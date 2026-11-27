@@ -1,0 +1,53 @@
+[package]
+name = "vocal-splitter"
+version = "1.0.0"
+edition = "2021"
+description = "Separate vocals from songs with the Demucs AI model, in pure Rust"
+license = "MIT"
+repository = "https://github.com/masterbatesai/vocal-splitter"
+
+[lib]
+name = "vocal_splitter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "VocalSplitter"
+path = "src/bin/gui/main.rs"
+
+[[bin]]
+name = "vocal-splitter"
+path = "src/bin/cli.rs"
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.9"
+candle-nn = "0.9"
+safetensors = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+realfft = "3"
+symphonia = { version = "0.5", features = ["all"] }
+rubato = "0.16"
+hound = "3"
+mp3lame-encoder = "0.2"
+ureq = "2"
+dirs = "6"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wgpu", "wayland", "x11"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+rayon = "1.12"
+gemm = "0.19"
+# Graphics backends for the fallback renderer (Direct3D 12 on Windows, Vulkan, Metal, GLES).
+wgpu = { version = "27", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "gles", "wgsl"] }
+cpal = "0.18.2"
+ab_glyph = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2

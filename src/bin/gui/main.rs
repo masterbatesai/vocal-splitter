@@ -1,0 +1,830 @@
+//! Vocal Splitter desktop app (egui).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32};
+
+mod theme;
+use serde::{Deserialize, Serialize};
+use vocal_splitter::apply::Cancelled;
+use vocal_splitter::audio::{self, Format, AUDIO_EXTENSIONS};
+use vocal_splitter::hub::MODELS;
+use vocal_splitter::player::{Player, Track};
+use vocal_splitter::separate::{
+    collect_audio_files, fmt_time, output_dir, song_base_name, JobOptions, Mode, Separator, APP_NAME,
+};
+
+enum Ev {
+    Log(String),
+    Song(usize, usize, String),
+    Progress(f32),
+    Download(u64, u64),
+    Track(Arc<Track>),
+    Finished(usize, usize, bool),
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct Settings {
+    model: String,
+    stems: bool,
+    mp3: bool,
+    minus: bool,
+    save_files: bool,
+    out_dir: String,
+    /// Volume per stem name (in %), e.g. "Vocals" -> 20
+    volumes: HashMap<String, f32>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let base = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+        Self {
+            model: MODELS[0].0.into(),
+            stems: false,
+            mp3: false,
+            minus: false,
+            save_files: false,
+            out_dir: base.join(APP_NAME).to_string_lossy().into_owned(),
+            volumes: HashMap::new(),
+        }
+    }
+}
+
+fn settings_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("VocalSplitter").join("settings.json"))
+}
+
+fn load_settings() -> Settings {
+    settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(s: &Settings) {
+    if let Some(p) = settings_path() {
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let _ = std::fs::write(p, serde_json::to_string_pretty(s).unwrap_or_default());
+    }
+}
+
+fn open_in_file_manager(p: &Path) {
+    let _ = std::fs::create_dir_all(p);
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(p).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(p).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+fn mb(bytes: usize) -> String {
+    format!("{:.0} MB", bytes as f64 / 1e6)
+}
+
+struct App {
+    files: Vec<PathBuf>,
+    settings: Settings,
+    busy: bool,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Ev>,
+    rx: Receiver<Ev>,
+    status: String,
+    progress: f32,
+    progress_text: String,
+    log: Vec<String>,
+    engine: Arc<Mutex<Option<Separator>>>,
+    song_started: Instant,
+    // listening
+    results: Vec<Arc<Track>>,
+    selected: Option<usize>,
+    player: Player,
+    exporting: Arc<AtomicBool>,
+    logo: theme::Logo,
+    show_about: bool,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let (tx, rx) = mpsc::channel();
+        let mut app = Self {
+            files: Vec::new(),
+            settings: load_settings(),
+            busy: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx,
+            rx,
+            status: "Add some songs to get started.".into(),
+            progress: 0.0,
+            progress_text: String::new(),
+            log: vec![format!(
+                "{APP_NAME} {} - running on the CPU with {} threads.",
+                env!("CARGO_PKG_VERSION"),
+                rayon::current_num_threads()
+            )],
+            engine: Arc::new(Mutex::new(None)),
+            song_started: Instant::now(),
+            results: Vec::new(),
+            selected: None,
+            player: Player::new(),
+            exporting: Arc::new(AtomicBool::new(false)),
+            logo: theme::Logo::default(),
+            show_about: false,
+        };
+        app.add_paths(initial);
+        app
+    }
+
+    fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let found = collect_audio_files(&paths);
+        if found.is_empty() {
+            self.log.push("No audio files found in what you added.".into());
+        }
+        for f in found {
+            if !self.files.contains(&f) {
+                self.files.push(f);
+            }
+        }
+        self.refresh_status();
+    }
+
+    fn refresh_status(&mut self) {
+        if !self.busy {
+            let n = self.files.len();
+            self.status = if n == 0 {
+                "Add some songs to get started.".into()
+            } else {
+                format!("{n} song{} ready.", if n == 1 { "" } else { "s" })
+            };
+        }
+    }
+
+    fn model_label(&self) -> &'static str {
+        MODELS.iter().find(|m| m.0 == self.settings.model).map(|m| m.1).unwrap_or(MODELS[0].1)
+    }
+
+    fn job_options(&self) -> JobOptions {
+        JobOptions {
+            mode: if self.settings.stems { Mode::Stems } else { Mode::Vocals },
+            format: if self.settings.mp3 { Format::Mp3 } else { Format::Wav },
+            shifts: 1,
+            minus: self.settings.minus && !self.settings.stems,
+            out_root: Some(PathBuf::from(self.settings.out_dir.trim())),
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        if self.settings.save_files {
+            let out = PathBuf::from(self.settings.out_dir.trim());
+            if self.settings.out_dir.trim().is_empty() {
+                self.log.push("Choose where to save the results first.".into());
+                return;
+            }
+            if let Err(e) = std::fs::create_dir_all(&out) {
+                self.log.push(format!("Can't use that folder: {e}"));
+                return;
+            }
+        }
+        save_settings(&self.settings);
+        let files = self.files.clone();
+        let model = self.settings.model.clone();
+        let opts = self.job_options();
+        let save_files = self.settings.save_files;
+        self.busy = true;
+        self.progress = 0.0;
+        self.cancel.store(false, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
+        let engine = self.engine.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let send = |e: Ev| {
+                let _ = tx.send(e);
+                ctx.request_repaint();
+            };
+            let total = files.len();
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+                let mut guard = engine.lock().unwrap();
+                if guard.as_ref().map(|s| s.name != model).unwrap_or(true) {
+                    *guard = None;
+                    send(Ev::Log(format!("Loading model '{model}' (downloaded once, the first time)...")));
+                    let mut last_pct = u64::MAX;
+                    let sep = Separator::load(&model, None, &mut |d, t| {
+                        let pct = if t > 0 { d * 1000 / t } else { 0 };
+                        if pct != last_pct {
+                            last_pct = pct;
+                            send(Ev::Download(d, t));
+                        }
+                        !cancel.load(Ordering::SeqCst)
+                    })?;
+                    *guard = Some(sep);
+                }
+                let sep = guard.as_ref().unwrap();
+                let mut ok = 0;
+                for (i, f) in files.iter().enumerate() {
+                    if cancel.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    send(Ev::Song(i, total, name.clone()));
+                    let t0 = Instant::now();
+                    let r = sep.separate_stems(
+                        f,
+                        &opts,
+                        &mut |p| {
+                            send(Ev::Progress(p));
+                            !cancel.load(Ordering::SeqCst)
+                        },
+                        &mut |m| send(Ev::Log(m.to_string())),
+                    );
+                    match r {
+                        Ok(outputs) => {
+                            ok += 1;
+                            let took = fmt_time(t0.elapsed().as_secs_f64());
+                            if save_files {
+                                match sep.save_outputs(f, &outputs, &opts) {
+                                    Ok(w) => send(Ev::Log(format!(
+                                        "Saved {} files to {}",
+                                        w.len(),
+                                        w[0].parent().unwrap_or(Path::new("")).display()
+                                    ))),
+                                    Err(e) => send(Ev::Log(format!("Could not save files for {name}: {e:#}"))),
+                                }
+                            }
+                            let track = Track::new(name.clone(), f.clone(), &outputs, sep.bag.samplerate());
+                            send(Ev::Log(format!("Done in {took} - ready to listen ({} in memory).", mb(track.memory()))));
+                            send(Ev::Track(Arc::new(track)));
+                        }
+                        Err(e) if e.chain().any(|c| c.is::<Cancelled>()) => break,
+                        Err(e) => send(Ev::Log(format!("FAILED on {name}: {e:#}"))),
+                    }
+                }
+                let cancelled = cancel.load(Ordering::SeqCst);
+                if cancelled {
+                    send(Ev::Log("Cancelled.".into()));
+                }
+                send(Ev::Finished(ok, total, cancelled));
+                Ok(())
+            }));
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if e.chain().any(|c| c.is::<Cancelled>()) => {
+                    send(Ev::Log("Cancelled.".into()));
+                    send(Ev::Finished(0, total, true));
+                }
+                Ok(Err(e)) => send(Ev::Error(format!("{e:#}"))),
+                Err(_) => send(Ev::Error("internal error - please report it".into())),
+            }
+        });
+    }
+
+    fn poll(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Ev::Log(m) => self.log.push(m),
+                Ev::Song(i, n, name) => {
+                    self.status = format!("Working on: {name}");
+                    self.progress = 0.0;
+                    self.progress_text = format!("Song {} of {n}", i + 1);
+                    self.song_started = Instant::now();
+                }
+                Ev::Progress(p) => {
+                    self.progress = p;
+                    let el = self.song_started.elapsed().as_secs_f64();
+                    let eta = if p > 0.03 { format!(" - about {} left", fmt_time(el * (1.0 - p as f64) / p as f64)) } else { String::new() };
+                    let head = self.progress_text.split(" - ").next().unwrap_or("").to_string();
+                    self.progress_text = format!("{head} - {:.0}%{eta}", p * 100.0);
+                }
+                Ev::Download(d, t) => {
+                    self.status = "Downloading the AI model (first time only)...".into();
+                    self.progress = if t > 0 { d as f32 / t as f32 } else { 0.0 };
+                    self.progress_text = format!("{:.0} of {:.0} MB", d as f64 / 1e6, t as f64 / 1e6);
+                }
+                Ev::Track(t) => {
+                    self.results.push(t);
+                    // show the first result right away; don't interrupt something playing
+                    if self.selected.is_none() || !self.player.is_playing() {
+                        self.select(self.results.len() - 1);
+                    }
+                }
+                Ev::Finished(ok, n, cancelled) => {
+                    self.busy = false;
+                    let songs = if n == 1 { "song" } else { "songs" };
+                    self.status = match (cancelled, ok) {
+                        (true, 0) => "Cancelled.".into(),
+                        (true, _) => format!("Cancelled - finished {ok} of {n} {songs}."),
+                        (false, 0) => "Nothing was finished - see the log below.".into(),
+                        (false, _) => format!("Finished {ok} of {n} {songs} - listen below."),
+                    };
+                    if ok == n && n > 0 {
+                        self.progress = 1.0;
+                    }
+                    self.progress_text.clear();
+                }
+                Ev::Error(e) => {
+                    self.busy = false;
+                    self.log.push(format!("Error: {e}"));
+                    self.status = "Something went wrong - see the log below.".into();
+                    self.progress_text.clear();
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- listening
+
+    fn volume(&self, label: &str) -> f32 {
+        *self.settings.volumes.get(label).unwrap_or(&100.0)
+    }
+
+    fn apply_volumes(&self) {
+        if let Some(t) = self.player.track() {
+            for (i, l) in t.labels.iter().enumerate() {
+                self.player.set_gain(i, self.volume(l) / 100.0);
+            }
+        }
+    }
+
+    fn select(&mut self, i: usize) {
+        if i >= self.results.len() {
+            return;
+        }
+        self.selected = Some(i);
+        self.player.load(self.results[i].clone());
+        self.apply_volumes();
+    }
+
+    fn remove_selected(&mut self) {
+        if let Some(i) = self.selected {
+            self.player.unload();
+            self.results.remove(i);
+            self.selected = None;
+            if !self.results.is_empty() {
+                self.select(i.min(self.results.len() - 1));
+            }
+        }
+    }
+
+    fn mix_label(&self, t: &Track) -> String {
+        let parts: Vec<String> = t.labels.iter().map(|l| format!("{l} {:.0}%", self.volume(l))).collect();
+        parts.join(", ")
+    }
+
+    fn save_mix(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.player.track() else { return };
+        let base = song_base_name(&t.song);
+        let ext = if self.settings.mp3 { "mp3" } else { "wav" };
+        let suggested = format!("{base} ({}).{ext}", self.mix_label(&t));
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Save this mix")
+            .set_file_name(&suggested)
+            .add_filter("WAV (lossless)", &["wav"])
+            .add_filter("MP3 (320 kbps)", &["mp3"]);
+        let dir = PathBuf::from(self.settings.out_dir.trim());
+        if dir.is_dir() {
+            dlg = dlg.set_directory(&dir);
+        }
+        let Some(mut path) = dlg.save_file() else { return };
+        let format = match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()) {
+            Some(e) if e == "mp3" => Format::Mp3,
+            Some(e) if e == "wav" => Format::Wav,
+            _ => {
+                path.set_extension(ext);
+                if ext == "mp3" { Format::Mp3 } else { Format::Wav }
+            }
+        };
+        let gains: Vec<f32> = t.labels.iter().map(|l| self.volume(l) / 100.0).collect();
+        self.run_export(ctx, move || {
+            audio::save(&path, &t.mix(&gains), t.samplerate, format)?;
+            Ok(format!("Saved mix: {}", path.display()))
+        });
+    }
+
+    fn save_stems(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.player.track() else { return };
+        let opts = self.job_options();
+        let dir = output_dir(&t.song, opts.out_root.as_deref());
+        self.run_export(ctx, move || {
+            std::fs::create_dir_all(&dir)?;
+            let base = song_base_name(&t.song);
+            for (i, label) in t.labels.iter().enumerate() {
+                let path = dir.join(format!("{base} ({label}).{}", opts.format.extension()));
+                audio::save(&path, &t.stem_planar(i), t.samplerate, opts.format)?;
+            }
+            open_in_file_manager(&dir);
+            Ok(format!("Saved {} files to {}", t.labels.len(), dir.display()))
+        });
+    }
+
+    fn run_export(&mut self, ctx: &egui::Context, job: impl FnOnce() -> anyhow::Result<String> + Send + 'static) {
+        self.exporting.store(true, Ordering::SeqCst);
+        self.log.push("Saving...".into());
+        let tx = self.tx.clone();
+        let flag = self.exporting.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let msg = match job() {
+                Ok(m) => m,
+                Err(e) => format!("Could not save: {e:#}"),
+            };
+            let _ = tx.send(Ev::Log(msg));
+            flag.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+    }
+
+    fn listen_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        theme::label(ui, "Now Playing:");
+        if self.results.is_empty() {
+            theme::field_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Separated songs appear here - play them and set the volume of each part.").color(theme::STEEL_DIM));
+            });
+            return;
+        }
+        let total_mem: usize = self.results.iter().map(|t| t.memory()).sum();
+        ui.horizontal(|ui| {
+            let current = self.selected.and_then(|i| self.results.get(i));
+            let text = current.map(|t| format!("{}  [{}]", t.name, fmt_time(t.duration()))).unwrap_or_default();
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("result").width(ui.available_width() - 96.0).selected_text(text).show_ui(ui, |ui| {
+                for (i, t) in self.results.iter().enumerate() {
+                    if ui.selectable_label(Some(i) == self.selected, format!("{}  [{}]", t.name, fmt_time(t.duration()))).clicked() {
+                        pick = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = pick {
+                if Some(i) != self.selected {
+                    self.select(i);
+                }
+            }
+            if ui.add(egui::Button::new("Remove").min_size(egui::vec2(88.0, 24.0))).on_hover_text(format!("Free its memory (all songs use {})", mb(total_mem))).clicked() {
+                self.remove_selected();
+            }
+        });
+        let Some(track) = self.player.track() else { return };
+
+        // transport
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let playing = self.player.is_playing();
+            let label = if playing { "⏸ Pause" } else { "▶ Play" };
+            if ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).strong()).min_size(egui::vec2(96.0, 28.0))).clicked() {
+                if playing { self.player.pause() } else { self.player.play() }
+            }
+            if ui.add(egui::Button::new(egui::RichText::new("■").size(15.0)).min_size(egui::vec2(34.0, 28.0))).on_hover_text("Stop").clicked() {
+                self.player.pause();
+                self.player.seek(0.0);
+            }
+            let dur = track.duration();
+            let mut pos = self.player.position().min(dur);
+            ui.label(egui::RichText::new(fmt_time(pos)).monospace());
+            ui.spacing_mut().slider_width = (ui.available_width() - 52.0).max(80.0);
+            if ui.add(egui::Slider::new(&mut pos, 0.0..=dur).show_value(false)).changed() {
+                self.player.seek(pos);
+            }
+            ui.label(egui::RichText::new(fmt_time(dur)).monospace());
+        });
+        if let Some(err) = &self.player.error {
+            ui.colored_label(theme::WARN, format!("Can't play audio: {err}"));
+        }
+        ui.add_space(4.0);
+
+        // volumes
+        let mut changed = false;
+        theme::label(ui, "Volume:");
+        theme::field_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let name_w = 120.0;
+            for label in &track.labels {
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(name_w, 22.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_min_width(name_w);
+                        ui.label(egui::RichText::new(label).color(theme::LABEL));
+                    });
+                    let mut v = self.volume(label);
+                    ui.spacing_mut().slider_width = (ui.available_width() - 160.0).max(80.0);
+                    let resp = ui.add(egui::Slider::new(&mut v, 0.0..=100.0).suffix("%").step_by(1.0).fixed_decimals(0));
+                    if resp.changed() {
+                        self.settings.volumes.insert(label.clone(), v);
+                        changed = true;
+                    }
+                    let muted = v == 0.0;
+                    if ui.add(egui::Button::new(if muted { "Unmute" } else { "Mute" }).min_size(egui::vec2(64.0, 20.0))).clicked() {
+                        self.settings.volumes.insert(label.clone(), if muted { 100.0 } else { 0.0 });
+                        changed = true;
+                    }
+                });
+            }
+        });
+        let has_vocals = track.labels.iter().any(|l| l == "Vocals");
+        let mut presets: Vec<(&str, f32, f32)> = vec![("Original", 100.0, 100.0)];
+        if has_vocals {
+            presets.extend([("Karaoke", 0.0, 100.0), ("Vocals Only", 100.0, 0.0), ("Quiet Vocals", 20.0, 80.0)]);
+        }
+        ui.add_space(2.0);
+        let labels: Vec<(&str, bool)> = presets.iter().map(|p| (p.0, true)).collect();
+        if let Some(i) = theme::button_row(ui, &labels) {
+            let (_, vocals, others) = presets[i];
+            for l in &track.labels {
+                self.settings.volumes.insert(l.clone(), if l == "Vocals" { vocals } else { others });
+            }
+            changed = true;
+        }
+        if changed {
+            self.apply_volumes();
+        }
+        ui.add_space(4.0);
+        let busy = self.exporting.load(Ordering::SeqCst);
+        match theme::button_row(ui, &[("Save Mix...", !busy), ("Save Stems", !busy)]) {
+            Some(0) => self.save_mix(ctx),
+            Some(1) => self.save_stems(ctx),
+            _ => {}
+        }
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_about;
+        egui::Window::new(format!("About {APP_NAME}"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(egui::RichText::new(format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION"))).size(18.0).strong());
+                ui.add_space(4.0);
+                ui.label("Separates vocals from songs with the Demucs (HTDemucs) AI model, rewritten in pure Rust.");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Credits").color(theme::ACCENT));
+                ui.label("Demucs model & weights: Alexandre Défossez / Meta AI (MIT licence)");
+                ui.label("Logo font: Russo One by Jovanny Lemonad (SIL Open Font License)");
+                ui.label("Built with candle, egui, symphonia, rubato, cpal and LAME.");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(format!("Running on the CPU with {} threads.", rayon::current_num_threads())).color(theme::STEEL_DIM));
+            });
+        self.show_about = open;
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll();
+
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() && !self.busy {
+            self.add_paths(dropped);
+        }
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if self.player.track().is_some() && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+            if self.player.is_playing() { self.player.pause() } else { self.player.play() }
+        }
+        if self.player.is_playing() || self.busy {
+            ctx.request_repaint_after(Duration::from_millis(if self.busy { 50 } else { 100 }));
+        }
+
+        egui::TopBottomPanel::bottom("log")
+            .resizable(true)
+            .default_height(64.0)
+            .frame(egui::Frame::new().fill(theme::FIELD).inner_margin(egui::Margin::symmetric(10, 6)).stroke(egui::Stroke::new(1.0_f32, theme::STEEL_DIM)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                    for line in &self.log {
+                        ui.label(egui::RichText::new(line).monospace().color(theme::ACCENT));
+                    }
+                });
+            });
+
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12))).show(ctx, |ui| {
+            theme::paint_background(ui);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let cw = ui.available_width() - 6.0;
+                ui.set_width(cw);
+                ui.set_max_width(cw);
+                self.logo.show(ui);
+                ui.add_space(4.0);
+                theme::progress_strip(ui, self.progress, self.busy);
+                ui.add_space(6.0);
+
+                // ---- songs ----
+                theme::label(ui, "Songs:");
+                let mut remove = None;
+                theme::field_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical().id_salt("songs").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
+                        if self.files.is_empty() {
+                            ui.add_space(10.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(egui::RichText::new("Drag & drop songs or folders here").color(theme::STEEL_DIM));
+                            });
+                            ui.add_space(10.0);
+                        }
+                        for (i, f) in self.files.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(!self.busy, egui::Button::new("x").small()).on_hover_text("Remove").clicked() {
+                                    remove = Some(i);
+                                }
+                                ui.label(f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                                    .on_hover_text(f.display().to_string());
+                            });
+                        }
+                    });
+                });
+                if let Some(i) = remove {
+                    self.files.remove(i);
+                    self.refresh_status();
+                }
+
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    // ---- quality / mode ----
+                    theme::label(ui, "Quality:");
+                    let w = ui.available_width();
+                    egui::ComboBox::from_id_salt("model").width(w).selected_text(self.model_label()).show_ui(ui, |ui| {
+                        for (name, label, size) in MODELS {
+                            ui.selectable_value(&mut self.settings.model, name.to_string(), *label)
+                                .on_hover_text(format!("Model '{name}', about {size} MB download"));
+                        }
+                    });
+                    ui.columns(2, |cols| {
+                        let cw0 = cols[0].available_width();
+                        theme::label(&mut cols[0], "Split Into:");
+                        let mode_text = if self.settings.stems { "All parts" } else { "Vocals + Instrumental" };
+                        egui::ComboBox::from_id_salt("mode").width(cw0 - 8.0).selected_text(mode_text).show_ui(&mut cols[0], |ui| {
+                            ui.selectable_value(&mut self.settings.stems, false, "Vocals + Instrumental");
+                            ui.selectable_value(&mut self.settings.stems, true, "All parts (vocals, drums, bass, other...)");
+                        });
+                        let cw1 = cols[1].available_width();
+                        theme::label(&mut cols[1], "File Format:");
+                        let fmt = if self.settings.mp3 { "MP3 (320 kbps)" } else { "WAV (lossless)" };
+                        egui::ComboBox::from_id_salt("fmt").width(cw1 - 8.0).selected_text(fmt).show_ui(&mut cols[1], |ui| {
+                            ui.selectable_value(&mut self.settings.mp3, false, "WAV (lossless)");
+                            ui.selectable_value(&mut self.settings.mp3, true, "MP3 (320 kbps)");
+                        });
+                    });
+                    ui.add_space(2.0);
+                    ui.add_enabled(!self.settings.stems, egui::Checkbox::new(&mut self.settings.minus, "Faster: instrumental = song minus vocals"))
+                        .on_hover_text("Only runs the vocals part of the model (about 4x faster with Best quality).\nAny vocal the model misses stays in the instrumental.");
+                    ui.checkbox(&mut self.settings.save_files, "Also save the separated parts automatically")
+                        .on_hover_text("Off: just listen in the app, and save only what you want with the buttons below.");
+
+                    // ---- output ----
+                    theme::label(ui, "Save To:");
+                    ui.horizontal(|ui| {
+                        let gap = ui.spacing().item_spacing.x;
+                        let text_w = (ui.available_width() - 40.0 - 64.0 - 2.0 * gap - 6.0).max(80.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.settings.out_dir).desired_width(text_w));
+                        if ui.add(egui::Button::new("...").min_size(egui::vec2(40.0, 24.0))).on_hover_text("Choose folder").clicked() {
+                            if let Some(p) = rfd::FileDialog::new().set_directory(&self.settings.out_dir).pick_folder() {
+                                self.settings.out_dir = p.to_string_lossy().into_owned();
+                            }
+                        }
+                        if ui.add(egui::Button::new("Open").min_size(egui::vec2(64.0, 24.0))).clicked() {
+                            open_in_file_manager(Path::new(&self.settings.out_dir));
+                        }
+                    });
+                });
+
+                // ---- status ----
+                theme::label(ui, "Status:");
+                theme::field_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let line = if self.progress_text.is_empty() { self.status.clone() } else { format!("{}  -  {}", self.status, self.progress_text) };
+                    ui.label(egui::RichText::new(line).monospace().size(13.0).color(Color32::WHITE));
+                });
+                ui.add_space(8.0);
+
+                // ---- main buttons ----
+                let can_start = !self.files.is_empty();
+                let cancelling = self.cancel.load(Ordering::SeqCst);
+                let main = if self.busy { ("Cancel", !cancelling) } else { ("Separate", can_start) };
+                match theme::button_row(ui, &[("Add Songs...", !self.busy), main, ("About", true), ("Exit", true)]) {
+                    Some(0) => {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Audio", AUDIO_EXTENSIONS).pick_files() {
+                            self.add_paths(p);
+                        }
+                    }
+                    Some(1) => {
+                        if self.busy {
+                            self.cancel.store(true, Ordering::SeqCst);
+                            self.status = "Cancelling...".into();
+                        } else {
+                            self.start(ctx);
+                        }
+                    }
+                    Some(2) => self.show_about = true,
+                    Some(3) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    _ => {}
+                }
+                ui.add_space(10.0);
+                ui.separator();
+
+                // ---- listening ----
+                self.listen_ui(ui, ctx);
+                ui.add_space(6.0);
+            });
+        });
+
+        self.about_window(ctx);
+
+        if hovering && !self.busy {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop")));
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(170));
+            painter.rect_stroke(screen.shrink(12.0), 0.0, egui::Stroke::new(2.0_f32, theme::STEEL), egui::StrokeKind::Inside);
+            painter.text(screen.center(), egui::Align2::CENTER_CENTER, "DROP SONGS TO ADD THEM", egui::FontId::proportional(24.0), Color32::WHITE);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.player.pause();
+        save_settings(&self.settings);
+    }
+}
+
+fn log_dir() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("VocalSplitter")
+}
+
+/// Shows an error box (the app has no console window on Windows, so errors
+/// would otherwise be invisible) and writes it to a log file.
+fn show_error(msg: &str) {
+    let dir = log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let log = dir.join("error.log");
+    let _ = std::fs::write(&log, msg);
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(APP_NAME)
+        .set_description(format!("{msg}\n\n(This message was also saved to {})", log.display()))
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = format!(
+            "{APP_NAME} {} crashed.\n\n{info}\n\nSystem: {} {}, {} CPU threads.",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)
+        );
+        eprintln!("{msg}");
+        show_error(&msg);
+    }));
+
+    let initial: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // OpenGL first; if that fails, restart this program with Direct3D/Vulkan (wgpu).
+    // (A process can only open one event loop, hence the restart.)
+    let fallback = std::env::var("VS_RENDERER").map(|v| v == "wgpu").unwrap_or(false);
+    let renderer = if fallback { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow };
+    let options = eframe::NativeOptions {
+        renderer,
+        viewport: egui::ViewportBuilder::default()
+            .with_title(APP_NAME)
+            .with_inner_size([640.0, 980.0])
+            .with_min_inner_size([520.0, 520.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    let files = initial.clone();
+    let Err(e) = eframe::run_native(APP_NAME, options, Box::new(move |cc| Ok(Box::new(App::new(cc, files))))) else {
+        return;
+    };
+    eprintln!("{renderer:?} renderer failed: {e}");
+    if !fallback {
+        if let Ok(exe) = std::env::current_exe() {
+            let started = std::process::Command::new(exe)
+                .args(&initial)
+                .env("VS_RENDERER", "wgpu")
+                .env("VS_FIRST_ERROR", e.to_string())
+                .spawn();
+            if started.is_ok() {
+                return;
+            }
+        }
+    }
+    let first = std::env::var("VS_FIRST_ERROR").unwrap_or_default();
+    show_error(&format!(
+        "{APP_NAME} could not open its window - no graphics renderer worked.\n\n\
+         OpenGL: {}\nDirect3D/Vulkan: {e}\n\n\
+         Updating the graphics card driver (from the NVIDIA, AMD or Intel website) usually fixes this.\n\
+         The command-line version (vocal-splitter.exe) works without graphics.",
+        if first.is_empty() { "(not tried)".to_string() } else { first }
+    ));
+}

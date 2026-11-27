@@ -1,0 +1,56 @@
+name: Build & release
+
+# Builds the Windows app on GitHub's servers. Pushing a tag like v1.0.0
+# publishes a release with VocalSplitter-<tag>-windows-x64.zip attached.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (static C runtime, runs on any 64-bit Windows 10/11)
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --bins
+
+      - name: Test
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo test --release --lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/VocalSplitter.exe, target/release/vocal-splitter.exe, README.md, LICENSE dist/
+          Compress-Archive -Path dist/* -DestinationPath "VocalSplitter-$name-windows-x64.zip"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: VocalSplitter-windows-x64
+          path: VocalSplitter-*-windows-x64.zip
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: >
+          gh release create "${{ github.ref_name }}"
+          "VocalSplitter-${{ github.ref_name }}-windows-x64.zip"
+          --title "Vocal Splitter ${{ github.ref_name }}"
+          --notes-file .github/release-notes.md

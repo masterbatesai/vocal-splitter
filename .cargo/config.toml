@@ -1,0 +1,7 @@
+# Put the Visual C++ runtime inside the .exe, so it runs on PCs without the
+# "Microsoft Visual C++ Redistributable" installed (no VCRUNTIME140.dll errors).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
