@@ -35,7 +35,7 @@ jobs:
         run: |
           $name = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/VocalSplitter.exe, target/release/vocal-splitter.exe, README.md, LICENSE dist/
+          Copy-Item target/release/VocalSplitter.exe, target/release/vocal-splitter-cli.exe, README.md, LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath "VocalSplitter-$name-windows-x64.zip"
 
       - name: Upload build

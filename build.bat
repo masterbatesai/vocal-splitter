@@ -28,10 +28,10 @@ if errorlevel 1 goto :fail
 
 if not exist dist mkdir dist
 copy /y "target\release\VocalSplitter.exe" dist\ >nul || goto :fail
-copy /y "target\release\vocal-splitter.exe" dist\ >nul || goto :fail
+copy /y "target\release\vocal-splitter-cli.exe" dist\ >nul || goto :fail
 echo.
 echo  Done. The app is dist\VocalSplitter.exe - one file, you can move it anywhere or share it.
-echo  (dist\vocal-splitter.exe is the command-line version.)
+echo  (dist\vocal-splitter-cli.exe is the command-line version.)
 echo.
 pause
 exit /b 0

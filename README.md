@@ -44,11 +44,12 @@ Linux also needs the ALSA development package for audio playback (`sudo apt inst
 
 ## Use it
 
-Open `VocalSplitter.exe`, drag songs or folders into the window, and click **Separate vocals**.
+Open `VocalSplitter.exe`, drag songs or folders into the window, and click **Separate**.
 
 ### Listening in the app
 
-Each separated song appears under **Listen**. Press **Play** (or the space bar) and use the
+Each separated song appears under **Now Playing**, right below the buttons; the settings then
+fold into a **Settings** section at the bottom of the window. Press **Play** (or the space bar) and use the
 sliders to set the volume of each part, for example **Vocals 20%** and **Instrumental 80%**. The
 change is instant while the song plays. Presets: *Original*, *Karaoke (no vocals)*, *Vocals only*
 and *Quiet vocals*. The app remembers your slider settings.
@@ -83,8 +84,10 @@ vocals are separated, which is set by **Separation Quality**:
 
 **Lyrics Language** is detected automatically; choose it yourself if the detection is wrong.
 Sung lyrics are harder than speech, so expect some misheard words, especially with fast rap,
-heavy effects or many backing vocals. Parts where the vocals are silent are skipped, which
-stops the model from making up text during instrumental breaks. English, Russian and Turkish
+heavy effects or many backing vocals. The separated vocals tell the app where someone is
+singing: silent parts are skipped, which stops the model from making up text during
+instrumental breaks, and singing that still has no lyrics after the first pass is checked again. Lines it's known to invent, like
+subtitle credits ("Субтитры сделал DimaTorzok") or "Thanks for watching!", are removed too. English, Russian and Turkish
 work well; Azerbaijani works, but with more mistakes.
 
 | Setting | What it does |
@@ -101,6 +104,17 @@ huggingface.co the first time each quality is used. They're stored in
 
 Input formats: MP3, WAV, FLAC, OGG/Vorbis, M4A/AAC, ALAC, AIFF and more. No FFmpeg is needed.
 
+### Removing the app
+
+Vocal Splitter doesn't install anything. To remove it completely:
+
+1. Open **About** and click **Delete Models...** to delete the downloaded AI models
+   (up to about 3 GB with both lyrics models). They're in `%LOCALAPPDATA%\VocalSplitter\models`.
+2. Delete `VocalSplitter.exe` and `vocal-splitter-cli.exe`.
+3. Optionally delete its settings in `%APPDATA%\VocalSplitter`.
+
+Songs you saved stay in `Music\Vocal Splitter`.
+
 ### Speed
 
 It runs on the CPU and uses all cores. In testing it was roughly 2× slower than PyTorch on the same
@@ -111,14 +125,18 @@ with the "song minus vocals" option.
 
 ## Command line
 
+`vocal-splitter-cli.exe` is the same engine without a window, for scripts and batches.
+Run it from a terminal:
+
 ```
-vocal-splitter song.mp3                        # vocals + instrumental, best quality, WAV
-vocal-splitter "C:\Music\Album" -o out --mp3   # whole folder, MP3 output
-vocal-splitter song.mp3 -m htdemucs --minus    # quickest
-vocal-splitter song.mp3 --stems -m htdemucs_6s # 6 stems
-vocal-splitter song.mp3 --lyrics accurate      # also write the lyrics (.txt + .lrc)
-vocal-splitter song.mp3 --lyrics fast --language az
-vocal-splitter --help
+vocal-splitter-cli song.mp3                        # vocals + instrumental, best quality, WAV
+vocal-splitter-cli "C:\Music\Album" -o out --mp3   # whole folder, MP3 output
+vocal-splitter-cli song.mp3 -m htdemucs --minus    # quickest
+vocal-splitter-cli song.mp3 --stems -m htdemucs_6s # 6 stems
+vocal-splitter-cli song.mp3 --lyrics accurate      # also write the lyrics (.txt + .lrc)
+vocal-splitter-cli song.mp3 --lyrics fast --language az
+vocal-splitter-cli --delete-models                 # delete the downloaded AI models
+vocal-splitter-cli --help
 ```
 
 ## How it's built

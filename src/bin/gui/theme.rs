@@ -205,22 +205,27 @@ pub struct Logo {
     tex: Option<(usize, TextureHandle)>,
 }
 
+/// Logo banner height limit (points).
+const LOGO_MAX_H: f32 = 104.0;
+
 impl Logo {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ppp = ui.ctx().pixels_per_point();
         let width = ui.available_width();
         let px_w = ((width * ppp).round() as usize).max(64);
-        let px_h = (px_w as f32 * 0.34) as usize;
+        // a one-line banner, at most LOGO_MAX_H tall, so the controls get the room
+        let height = (width * 0.17).min(LOGO_MAX_H);
+        let px_h = ((height * ppp).round() as usize).max(24);
         let resizing = ui.ctx().input(|i| i.pointer.any_down());
         let stale = self.tex.as_ref().map(|(w, _)| *w != px_w).unwrap_or(true);
         if stale && (self.tex.is_none() || !resizing) {
-            let rgba = vocal_splitter::logo::render(&["VOCAL", "SPLITTER"], px_w, px_h);
+            let rgba = vocal_splitter::logo::render(&["VOCAL SPLITTER"], px_w, px_h);
             let img = egui::ColorImage::from_rgba_unmultiplied([px_w, px_h], &rgba);
             let tex = ui.ctx().load_texture("logo", img, egui::TextureOptions::LINEAR);
             self.tex = Some((px_w, tex));
         }
         if let Some((_, tex)) = &self.tex {
-            let size = Vec2::new(width, width * 0.34);
+            let size = Vec2::new(width, height);
             ui.add(egui::Image::new((tex.id(), size)));
         }
     }

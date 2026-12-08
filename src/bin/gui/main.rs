@@ -1,7 +1,7 @@
 //! Vocal Splitter desktop app (egui).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +15,7 @@ mod theme;
 use serde::{Deserialize, Serialize};
 use vocal_splitter::apply::Cancelled;
 use vocal_splitter::audio::{self, Format, AUDIO_EXTENSIONS};
-use vocal_splitter::hub::MODELS;
+use vocal_splitter::hub::{cache_root, MODELS};
 use vocal_splitter::lyrics::{self, Lyrics, Transcriber, LANGUAGES, LYRICS_MODELS};
 use vocal_splitter::player::{Player, Track};
 use vocal_splitter::separate::{
@@ -31,10 +31,13 @@ enum Ev {
     /// new status line and progress label, progress reset
     Stage(String, String),
     Lyrics(PathBuf, Lyrics),
-    Finished(usize, usize, bool),
+    /// ok, total, cancelled, the last failure (if any)
+    Finished(usize, usize, bool, Option<String>),
     /// a lyrics job ended, with this status
     Done(String),
     Error(String),
+    /// the parts of this song were written to disk
+    Saved(PathBuf),
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -104,6 +107,40 @@ fn open_in_file_manager(p: &Path) {
 
 fn mb(bytes: usize) -> String {
     format!("{:.0} MB", bytes as f64 / 1e6)
+}
+
+/// A short, plain cause for the Status box; the full error goes to the log.
+fn friendly_error(e: &str) -> String {
+    let l = e.to_lowercase();
+    if l.contains("download") || l.contains("dns") || l.contains("connect") || l.contains("timed out") || l.contains("huggingface") {
+        "Could not download the AI model - check your internet connection.".into()
+    } else if l.contains("not enough space") || l.contains("no space") || l.contains("os error 112") || l.contains("os error 28") {
+        "The disk is full - free some space and try again.".into()
+    } else if l.contains("access is denied") || l.contains("permission denied") {
+        "Windows didn't allow access to a file or folder - try another Save To folder.".into()
+    } else if l.contains("decod") || l.contains("unsupported") || l.contains("probe") {
+        "Could not read this audio file - it may be damaged or in an unsupported format.".into()
+    } else {
+        let first = e.split(": ").next().unwrap_or(e);
+        let short: String = first.chars().take(110).collect();
+        format!("Error: {short}")
+    }
+}
+
+/// Total size of the files in a folder (recursively).
+fn folder_size(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => folder_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 { format!("{:.1} GB", bytes as f64 / 1e9) } else { format!("{:.0} MB", bytes as f64 / 1e6) }
 }
 
 /// Transcribe a separated song's vocals, loading (or downloading) the lyrics model first if needed.
@@ -182,6 +219,16 @@ struct App {
     exporting: Arc<AtomicBool>,
     logo: theme::Logo,
     show_about: bool,
+    /// songs whose parts were saved to disk (nothing to lose on quit)
+    saved: HashSet<PathBuf>,
+    /// the "quit anyway?" question is showing
+    confirm_quit: bool,
+    allow_close: bool,
+    /// fitted the window to the screen
+    fitted: bool,
+    /// size of the downloaded models, measured when About opens
+    models_size: Option<u64>,
+    confirm_delete_models: bool,
 }
 
 impl App {
@@ -213,6 +260,12 @@ impl App {
             exporting: Arc::new(AtomicBool::new(false)),
             logo: theme::Logo::default(),
             show_about: false,
+            saved: HashSet::new(),
+            confirm_quit: false,
+            allow_close: false,
+            fitted: false,
+            models_size: None,
+            confirm_delete_models: false,
         };
         app.add_paths(initial);
         app
@@ -311,6 +364,7 @@ impl App {
                 }
                 let sep = guard.as_ref().unwrap();
                 let mut ok = 0;
+                let mut last_error = None;
                 for (i, f) in files.iter().enumerate() {
                     if cancel.load(Ordering::SeqCst) {
                         break;
@@ -333,11 +387,10 @@ impl App {
                             let took = fmt_time(t0.elapsed().as_secs_f64());
                             if save_files {
                                 match sep.save_outputs(f, &outputs, &opts) {
-                                    Ok(w) => send(Ev::Log(format!(
-                                        "Saved {} files to {}",
-                                        w.len(),
-                                        w[0].parent().unwrap_or(Path::new("")).display()
-                                    ))),
+                                    Ok(w) => {
+                                        send(Ev::Log(format!("Saved {} files to {}", w.len(), w[0].parent().unwrap_or(Path::new("")).display())));
+                                        send(Ev::Saved(f.clone()));
+                                    }
                                     Err(e) => send(Ev::Log(format!("Could not save files for {name}: {e:#}"))),
                                 }
                             }
@@ -362,21 +415,24 @@ impl App {
                             }
                         }
                         Err(e) if e.chain().any(|c| c.is::<Cancelled>()) => break,
-                        Err(e) => send(Ev::Log(format!("FAILED on {name}: {e:#}"))),
+                        Err(e) => {
+                            send(Ev::Log(format!("FAILED on {name}: {e:#}")));
+                            last_error = Some(format!("{e:#}"));
+                        }
                     }
                 }
                 let cancelled = cancel.load(Ordering::SeqCst);
                 if cancelled {
                     send(Ev::Log("Cancelled.".into()));
                 }
-                send(Ev::Finished(ok, total, cancelled));
+                send(Ev::Finished(ok, total, cancelled, last_error));
                 Ok(())
             }));
             match res {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) if e.chain().any(|c| c.is::<Cancelled>()) => {
                     send(Ev::Log("Cancelled.".into()));
-                    send(Ev::Finished(0, total, true));
+                    send(Ev::Finished(0, total, true, None));
                 }
                 Ok(Err(e)) => send(Ev::Error(format!("{e:#}"))),
                 Err(_) => send(Ev::Error("internal error - please report it".into())),
@@ -431,13 +487,15 @@ impl App {
                         self.select(self.results.len() - 1);
                     }
                 }
-                Ev::Finished(ok, n, cancelled) => {
+                Ev::Finished(ok, n, cancelled, last_error) => {
                     self.busy = false;
                     let songs = if n == 1 { "song" } else { "songs" };
+                    let cause = last_error.as_deref().map(friendly_error).unwrap_or_else(|| "see the log below.".into());
                     self.status = match (cancelled, ok) {
                         (true, 0) => "Cancelled.".into(),
                         (true, _) => format!("Cancelled - finished {ok} of {n} {songs}."),
-                        (false, 0) => "Nothing was finished - see the log below.".into(),
+                        (false, 0) => format!("Nothing was finished. {cause}"),
+                        (false, _) if ok < n => format!("Finished {ok} of {n} {songs} - {} failed, see the log.", n - ok),
                         (false, _) => format!("Finished {ok} of {n} {songs} - listen below."),
                     };
                     if ok == n && n > 0 {
@@ -448,8 +506,11 @@ impl App {
                 Ev::Error(e) => {
                     self.busy = false;
                     self.log.push(format!("Error: {e}"));
-                    self.status = "Something went wrong - see the log below.".into();
+                    self.status = friendly_error(&e);
                     self.progress_text.clear();
+                }
+                Ev::Saved(song) => {
+                    self.saved.insert(song);
                 }
             }
         }
@@ -518,7 +579,8 @@ impl App {
             }
         };
         let gains: Vec<f32> = t.labels.iter().map(|l| self.volume(l) / 100.0).collect();
-        self.run_export(ctx, move || {
+        let song = t.song.clone();
+        self.run_export(ctx, song, move || {
             audio::save(&path, &t.mix(&gains), t.samplerate, format)?;
             Ok(format!("Saved mix: {}", path.display()))
         });
@@ -528,7 +590,8 @@ impl App {
         let Some(t) = self.player.track() else { return };
         let opts = self.job_options();
         let dir = output_dir(&t.song, opts.out_root.as_deref());
-        self.run_export(ctx, move || {
+        let song = t.song.clone();
+        self.run_export(ctx, song, move || {
             std::fs::create_dir_all(&dir)?;
             let base = song_base_name(&t.song);
             for (i, label) in t.labels.iter().enumerate() {
@@ -576,7 +639,7 @@ impl App {
                 }
                 Ok(Err(e)) => {
                     send(Ev::Log(format!("Lyrics FAILED: {e:#}")));
-                    send(Ev::Done("Could not write out the lyrics - see the log below.".into()));
+                    send(Ev::Done(format!("Lyrics failed. {}", friendly_error(&format!("{e:#}")))));
                 }
                 Err(_) => send(Ev::Error("internal error - please report it".into())),
             }
@@ -649,7 +712,7 @@ impl App {
         }
     }
 
-    fn run_export(&mut self, ctx: &egui::Context, job: impl FnOnce() -> anyhow::Result<String> + Send + 'static) {
+    fn run_export(&mut self, ctx: &egui::Context, song: PathBuf, job: impl FnOnce() -> anyhow::Result<String> + Send + 'static) {
         self.exporting.store(true, Ordering::SeqCst);
         self.log.push("Saving...".into());
         let tx = self.tx.clone();
@@ -657,13 +720,148 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let msg = match job() {
-                Ok(m) => m,
+                Ok(m) => {
+                    let _ = tx.send(Ev::Saved(song));
+                    m
+                }
                 Err(e) => format!("Could not save: {e:#}"),
             };
             let _ = tx.send(Ev::Log(msg));
             flag.store(false, Ordering::SeqCst);
             ctx.request_repaint();
         });
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.busy, |ui| {
+            // ---- quality / mode ----
+            theme::label(ui, "Separation Quality:");
+            let w = ui.available_width();
+            egui::ComboBox::from_id_salt("model").width(w).selected_text(self.model_label()).show_ui(ui, |ui| {
+                for (name, label, size) in MODELS {
+                    ui.selectable_value(&mut self.settings.model, name.to_string(), *label)
+                        .on_hover_text(format!("Model '{name}', about {size} MB download"));
+                }
+            });
+            ui.columns(2, |cols| {
+                let cw0 = cols[0].available_width();
+                theme::label(&mut cols[0], "Split Into:");
+                let mode_text = if self.settings.stems { "All parts" } else { "Vocals + Instrumental" };
+                egui::ComboBox::from_id_salt("mode").width(cw0 - 8.0).selected_text(mode_text).show_ui(&mut cols[0], |ui| {
+                    ui.selectable_value(&mut self.settings.stems, false, "Vocals + Instrumental");
+                    ui.selectable_value(&mut self.settings.stems, true, "All parts (vocals, drums, bass, other...)");
+                });
+                let cw1 = cols[1].available_width();
+                theme::label(&mut cols[1], "File Format:");
+                let fmt = if self.settings.mp3 { "MP3 (320 kbps)" } else { "WAV (lossless)" };
+                egui::ComboBox::from_id_salt("fmt").width(cw1 - 8.0).selected_text(fmt).show_ui(&mut cols[1], |ui| {
+                    ui.selectable_value(&mut self.settings.mp3, false, "WAV (lossless)");
+                    ui.selectable_value(&mut self.settings.mp3, true, "MP3 (320 kbps)");
+                });
+            });
+            ui.add_space(2.0);
+            ui.add_enabled(!self.settings.stems, egui::Checkbox::new(&mut self.settings.minus, "Faster: instrumental = song minus vocals"))
+                .on_hover_text("Only runs the vocals part of the model (about 4x faster with Best quality).\nAny vocal the model misses stays in the instrumental.");
+            ui.checkbox(&mut self.settings.save_files, "Also save the separated parts automatically")
+                .on_hover_text("Off: just listen in the app, and save only what you want with the buttons below.");
+
+            // ---- lyrics ----
+            ui.add_space(2.0);
+            ui.separator();
+            ui.columns(2, |cols| {
+                let cw0 = cols[0].available_width();
+                theme::label(&mut cols[0], "Lyrics Model (text only):");
+                let current = lyrics::model_label(&self.settings.lyrics_model);
+                egui::ComboBox::from_id_salt("lyrics_model").width(cw0 - 8.0).selected_text(current).show_ui(&mut cols[0], |ui| {
+                    for (id, label, _, size, about) in LYRICS_MODELS {
+                        ui.selectable_value(&mut self.settings.lyrics_model, id.to_string(), *label)
+                            .on_hover_text(format!("{about}\nAbout {:.1} GB download, once.", *size as f64 / 1000.0));
+                    }
+                });
+                let cw1 = cols[1].available_width();
+                theme::label(&mut cols[1], "Lyrics Language:");
+                let langs: Vec<(&str, &str)> = LANGUAGES
+                    .iter()
+                    .filter(|l| !(self.settings.lyrics_model == "fast" && l.0 == "yue"))
+                    .cloned()
+                    .collect();
+                if self.settings.lyrics_language != "auto" && !langs.iter().any(|l| l.0 == self.settings.lyrics_language) {
+                    self.settings.lyrics_language = "auto".into();
+                }
+                let shown = if self.settings.lyrics_language == "auto" { "Detect automatically" } else { lyrics::language_name(&self.settings.lyrics_language) };
+                let mut sorted = langs.clone();
+                sorted.sort_by_key(|l| l.1);
+                egui::ComboBox::from_id_salt("lyrics_lang").width(cw1 - 8.0).height(320.0).selected_text(shown).show_ui(&mut cols[1], |ui| {
+                    ui.selectable_value(&mut self.settings.lyrics_language, "auto".into(), "Detect automatically");
+                    for (code, name) in sorted {
+                        ui.selectable_value(&mut self.settings.lyrics_language, code.to_string(), name);
+                    }
+                });
+            });
+            ui.label(
+                egui::RichText::new("Only affects the lyrics text, not the vocal separation.")
+                    .size(12.0)
+                    .color(theme::STEEL_DIM),
+            );
+            ui.checkbox(&mut self.settings.auto_lyrics, "Also transcribe the lyrics after separating")
+                .on_hover_text("Shows the lyrics under Listen. With \"save automatically\" on, also saves a .txt and a .lrc file.");
+
+            // ---- output ----
+            theme::label(ui, "Save To:");
+            ui.horizontal(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let text_w = (ui.available_width() - 40.0 - 64.0 - 2.0 * gap - 6.0).max(80.0);
+                ui.add(egui::TextEdit::singleline(&mut self.settings.out_dir).desired_width(text_w));
+                if ui.add(egui::Button::new("...").min_size(egui::vec2(40.0, 24.0))).on_hover_text("Choose folder").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().set_directory(&self.settings.out_dir).pick_folder() {
+                        self.settings.out_dir = p.to_string_lossy().into_owned();
+                    }
+                }
+                if ui.add(egui::Button::new("Open").min_size(egui::vec2(64.0, 24.0))).clicked() {
+                    open_in_file_manager(Path::new(&self.settings.out_dir));
+                }
+            });
+        });
+
+    }
+
+    fn status_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // ---- status ----
+        theme::label(ui, "Status:");
+        theme::field_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let line = if self.progress_text.is_empty() { self.status.clone() } else { format!("{}  -  {}", self.status, self.progress_text) };
+            ui.add(egui::Label::new(egui::RichText::new(line).monospace().size(13.0).color(Color32::WHITE)).wrap());
+        });
+        ui.add_space(8.0);
+
+        // ---- main buttons ----
+        let can_start = !self.files.is_empty();
+        let cancelling = self.cancel.load(Ordering::SeqCst);
+        let main = if self.busy { ("Cancel", !cancelling) } else { ("Separate", can_start) };
+        match theme::button_row(ui, &[("Add Songs...", !self.busy), main, ("About", true), ("Exit", true)]) {
+            Some(0) => {
+                if let Some(p) = rfd::FileDialog::new().add_filter("Audio", AUDIO_EXTENSIONS).pick_files() {
+                    self.add_paths(p);
+                }
+            }
+            Some(1) => {
+                if self.busy {
+                    self.cancel.store(true, Ordering::SeqCst);
+                    self.status = "Cancelling...".into();
+                } else {
+                    self.start(ctx);
+                }
+            }
+            Some(2) => {
+                self.show_about = true;
+                self.models_size = None;
+            }
+            Some(3) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => {}
+        }
+        ui.add_space(10.0);
+        ui.separator();
     }
 
     fn listen_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -680,12 +878,21 @@ impl App {
             let current = self.selected.and_then(|i| self.results.get(i));
             let text = current.map(|t| format!("{}  [{}]", t.name, fmt_time(t.duration()))).unwrap_or_default();
             let mut pick = None;
-            egui::ComboBox::from_id_salt("result").width(ui.available_width() - 96.0).selected_text(text).show_ui(ui, |ui| {
-                for (i, t) in self.results.iter().enumerate() {
-                    if ui.selectable_label(Some(i) == self.selected, format!("{}  [{}]", t.name, fmt_time(t.duration()))).clicked() {
-                        pick = Some(i);
+            let full_name = current.map(|t| t.name.clone()).unwrap_or_default();
+            // a fixed width, so a long name is cut short instead of pushing Remove off the window
+            let combo_w = ui.available_width() - 96.0;
+            ui.allocate_ui(egui::vec2(combo_w, 24.0), |ui| {
+                ui.set_max_width(combo_w);
+                let combo = egui::ComboBox::from_id_salt("result").width(combo_w).truncate().selected_text(text).show_ui(ui, |ui| {
+                    ui.set_max_width(combo_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    for (i, t) in self.results.iter().enumerate() {
+                        if ui.selectable_label(Some(i) == self.selected, format!("{}  [{}]", t.name, fmt_time(t.duration()))).on_hover_text(&t.name).clicked() {
+                            pick = Some(i);
+                        }
                     }
-                }
+                });
+                combo.response.on_hover_text(full_name);
             });
             if let Some(i) = pick {
                 if Some(i) != self.selected {
@@ -799,14 +1006,129 @@ impl App {
                 ui.label("Built with candle, egui, symphonia, rubato, cpal and LAME.");
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(format!("Running on the CPU with {} threads.", rayon::current_num_threads())).color(theme::STEEL_DIM));
+
+                // ---- downloaded models
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Downloaded AI models").color(theme::ACCENT));
+                let dir = cache_root();
+                let size = *self.models_size.get_or_insert_with(|| folder_size(&dir));
+                ui.label(if size > 0 {
+                    format!("{} on this PC. They download again when needed.", size_text(size))
+                } else {
+                    "None on this PC right now.".to_string()
+                });
+                ui.add(egui::Label::new(egui::RichText::new(dir.display().to_string()).size(11.0).color(theme::STEEL_DIM)).truncate())
+                    .on_hover_text(dir.display().to_string());
+                ui.add_space(2.0);
+                if !self.confirm_delete_models {
+                    let can_delete = size > 0 && !self.busy;
+                    match theme::button_row(ui, &[("Open Folder", dir.exists()), ("Delete Models...", can_delete)]) {
+                        Some(0) => open_in_file_manager(&dir),
+                        Some(1) => self.confirm_delete_models = true,
+                        _ => {}
+                    }
+                    if self.busy && size > 0 {
+                        ui.label(egui::RichText::new("Wait until the current job is done to delete them.").size(12.0).color(theme::STEEL_DIM));
+                    }
+                } else {
+                    ui.colored_label(theme::WARN, format!("Delete {} of AI models? Nothing else is deleted.", size_text(size)));
+                    match theme::button_row(ui, &[("Keep Them", true), ("Delete", !self.busy)]) {
+                        Some(0) => self.confirm_delete_models = false,
+                        Some(1) => {
+                            self.delete_models();
+                            self.confirm_delete_models = false;
+                        }
+                        _ => {}
+                    }
+                }
             });
+        if !open {
+            self.confirm_delete_models = false;
+            self.models_size = None;
+        }
         self.show_about = open;
+    }
+
+    /// Delete the downloaded AI models (for example before removing the app).
+    fn delete_models(&mut self) {
+        // unload them first: Windows won't delete files that are open
+        *self.engine.lock().unwrap() = None;
+        *self.lyrics_engine.lock().unwrap() = None;
+        let dir = cache_root();
+        let before = folder_size(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let left = folder_size(&dir);
+        if left == 0 {
+            self.log.push(format!("Deleted the downloaded AI models ({}).", size_text(before)));
+            self.status = "AI models deleted - they download again when needed.".into();
+        } else {
+            self.log.push(format!("Could not delete everything in {} ({} left).", dir.display(), size_text(left)));
+            self.status = "Some model files could not be deleted - see the log below.".into();
+        }
+        self.models_size = Some(left);
+    }
+
+    fn unsaved_songs(&self) -> usize {
+        self.results.iter().filter(|t| !self.saved.contains(&t.song)).count()
+    }
+
+    fn quit_dialog(&mut self, ctx: &egui::Context) {
+        let unsaved = self.unsaved_songs();
+        let what = if self.busy {
+            "A job is still running and will be stopped.".to_string()
+        } else if unsaved == 1 {
+            "1 separated song hasn't been saved and will be lost.".to_string()
+        } else {
+            format!("{unsaved} separated songs haven't been saved and will be lost.")
+        };
+        // a modal: dims the window and blocks it; Escape or a click outside = keep working
+        let r = egui::Modal::new(egui::Id::new("quit"))
+            .backdrop_color(Color32::from_black_alpha(190))
+            .frame(egui::Frame::window(&ctx.style()).fill(theme::FIELD).stroke(egui::Stroke::new(1.0_f32, theme::STEEL)))
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(egui::RichText::new(format!("Quit {APP_NAME}?")).size(16.0).strong().color(Color32::WHITE));
+                ui.add_space(4.0);
+                ui.label(what);
+                ui.add_space(8.0);
+                theme::button_row(ui, &[("Keep Working", true), ("Quit Anyway", true)])
+            });
+        match r.inner {
+            Some(1) => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(_) => self.confirm_quit = false,
+            None if r.should_close() => self.confirm_quit = false,
+            None => {}
+        }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+
+        // On small screens (a 768p laptop), shrink the window to fit above the taskbar.
+        if !self.fitted {
+            if let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) {
+                self.fitted = true;
+                let h = ctx.input(|i| i.viewport().inner_rect.map(|r| r.height())).unwrap_or(980.0);
+                let room = monitor.y - 110.0;
+                if h > room && room >= 520.0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(640.0, room)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(((monitor.x - 640.0) / 2.0).max(0.0), 10.0)));
+                }
+            }
+        }
+
+        // Ask before quitting if that would stop a job or lose unsaved results.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.busy || self.unsaved_songs() > 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_quit = true;
+            }
+        }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() && !self.busy {
@@ -861,8 +1183,9 @@ impl eframe::App for App {
                                 if ui.add_enabled(!self.busy, egui::Button::new("x").small()).on_hover_text("Remove").clicked() {
                                     remove = Some(i);
                                 }
-                                ui.label(f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
-                                    .on_hover_text(f.display().to_string());
+                                // truncated, so a long name can't push the layout past the window edge
+                                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                ui.add(egui::Label::new(name).truncate()).on_hover_text(f.display().to_string());
                             });
                         }
                     });
@@ -872,137 +1195,30 @@ impl eframe::App for App {
                     self.refresh_status();
                 }
 
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    // ---- quality / mode ----
-                    theme::label(ui, "Separation Quality:");
-                    let w = ui.available_width();
-                    egui::ComboBox::from_id_salt("model").width(w).selected_text(self.model_label()).show_ui(ui, |ui| {
-                        for (name, label, size) in MODELS {
-                            ui.selectable_value(&mut self.settings.model, name.to_string(), *label)
-                                .on_hover_text(format!("Model '{name}', about {size} MB download"));
-                        }
-                    });
-                    ui.columns(2, |cols| {
-                        let cw0 = cols[0].available_width();
-                        theme::label(&mut cols[0], "Split Into:");
-                        let mode_text = if self.settings.stems { "All parts" } else { "Vocals + Instrumental" };
-                        egui::ComboBox::from_id_salt("mode").width(cw0 - 8.0).selected_text(mode_text).show_ui(&mut cols[0], |ui| {
-                            ui.selectable_value(&mut self.settings.stems, false, "Vocals + Instrumental");
-                            ui.selectable_value(&mut self.settings.stems, true, "All parts (vocals, drums, bass, other...)");
-                        });
-                        let cw1 = cols[1].available_width();
-                        theme::label(&mut cols[1], "File Format:");
-                        let fmt = if self.settings.mp3 { "MP3 (320 kbps)" } else { "WAV (lossless)" };
-                        egui::ComboBox::from_id_salt("fmt").width(cw1 - 8.0).selected_text(fmt).show_ui(&mut cols[1], |ui| {
-                            ui.selectable_value(&mut self.settings.mp3, false, "WAV (lossless)");
-                            ui.selectable_value(&mut self.settings.mp3, true, "MP3 (320 kbps)");
-                        });
-                    });
-                    ui.add_space(2.0);
-                    ui.add_enabled(!self.settings.stems, egui::Checkbox::new(&mut self.settings.minus, "Faster: instrumental = song minus vocals"))
-                        .on_hover_text("Only runs the vocals part of the model (about 4x faster with Best quality).\nAny vocal the model misses stays in the instrumental.");
-                    ui.checkbox(&mut self.settings.save_files, "Also save the separated parts automatically")
-                        .on_hover_text("Off: just listen in the app, and save only what you want with the buttons below.");
-
-                    // ---- lyrics ----
-                    ui.add_space(2.0);
-                    ui.separator();
-                    ui.columns(2, |cols| {
-                        let cw0 = cols[0].available_width();
-                        theme::label(&mut cols[0], "Lyrics Model (text only):");
-                        let current = lyrics::model_label(&self.settings.lyrics_model);
-                        egui::ComboBox::from_id_salt("lyrics_model").width(cw0 - 8.0).selected_text(current).show_ui(&mut cols[0], |ui| {
-                            for (id, label, _, size, about) in LYRICS_MODELS {
-                                ui.selectable_value(&mut self.settings.lyrics_model, id.to_string(), *label)
-                                    .on_hover_text(format!("{about}\nAbout {:.1} GB download, once.", *size as f64 / 1000.0));
-                            }
-                        });
-                        let cw1 = cols[1].available_width();
-                        theme::label(&mut cols[1], "Lyrics Language:");
-                        let langs: Vec<(&str, &str)> = LANGUAGES
-                            .iter()
-                            .filter(|l| !(self.settings.lyrics_model == "fast" && l.0 == "yue"))
-                            .cloned()
-                            .collect();
-                        if self.settings.lyrics_language != "auto" && !langs.iter().any(|l| l.0 == self.settings.lyrics_language) {
-                            self.settings.lyrics_language = "auto".into();
-                        }
-                        let shown = if self.settings.lyrics_language == "auto" { "Detect automatically" } else { lyrics::language_name(&self.settings.lyrics_language) };
-                        let mut sorted = langs.clone();
-                        sorted.sort_by_key(|l| l.1);
-                        egui::ComboBox::from_id_salt("lyrics_lang").width(cw1 - 8.0).height(320.0).selected_text(shown).show_ui(&mut cols[1], |ui| {
-                            ui.selectable_value(&mut self.settings.lyrics_language, "auto".into(), "Detect automatically");
-                            for (code, name) in sorted {
-                                ui.selectable_value(&mut self.settings.lyrics_language, code.to_string(), name);
-                            }
-                        });
-                    });
-                    ui.label(
-                        egui::RichText::new("Only affects the lyrics text, not the vocal separation.")
-                            .size(12.0)
-                            .color(theme::STEEL_DIM),
-                    );
-                    ui.checkbox(&mut self.settings.auto_lyrics, "Also transcribe the lyrics after separating")
-                        .on_hover_text("Shows the lyrics under Listen. With \"save automatically\" on, also saves a .txt and a .lrc file.");
-
-                    // ---- output ----
-                    theme::label(ui, "Save To:");
-                    ui.horizontal(|ui| {
-                        let gap = ui.spacing().item_spacing.x;
-                        let text_w = (ui.available_width() - 40.0 - 64.0 - 2.0 * gap - 6.0).max(80.0);
-                        ui.add(egui::TextEdit::singleline(&mut self.settings.out_dir).desired_width(text_w));
-                        if ui.add(egui::Button::new("...").min_size(egui::vec2(40.0, 24.0))).on_hover_text("Choose folder").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().set_directory(&self.settings.out_dir).pick_folder() {
-                                self.settings.out_dir = p.to_string_lossy().into_owned();
-                            }
-                        }
-                        if ui.add(egui::Button::new("Open").min_size(egui::vec2(64.0, 24.0))).clicked() {
-                            open_in_file_manager(Path::new(&self.settings.out_dir));
-                        }
-                    });
-                });
-
-                // ---- status ----
-                theme::label(ui, "Status:");
-                theme::field_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let line = if self.progress_text.is_empty() { self.status.clone() } else { format!("{}  -  {}", self.status, self.progress_text) };
-                    ui.label(egui::RichText::new(line).monospace().size(13.0).color(Color32::WHITE));
-                });
-                ui.add_space(8.0);
-
-                // ---- main buttons ----
-                let can_start = !self.files.is_empty();
-                let cancelling = self.cancel.load(Ordering::SeqCst);
-                let main = if self.busy { ("Cancel", !cancelling) } else { ("Separate", can_start) };
-                match theme::button_row(ui, &[("Add Songs...", !self.busy), main, ("About", true), ("Exit", true)]) {
-                    Some(0) => {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Audio", AUDIO_EXTENSIONS).pick_files() {
-                            self.add_paths(p);
-                        }
-                    }
-                    Some(1) => {
-                        if self.busy {
-                            self.cancel.store(true, Ordering::SeqCst);
-                            self.status = "Cancelling...".into();
-                        } else {
-                            self.start(ctx);
-                        }
-                    }
-                    Some(2) => self.show_about = true,
-                    Some(3) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    _ => {}
+                let has_results = !self.results.is_empty();
+                if !has_results {
+                    self.settings_ui(ui);
                 }
-                ui.add_space(10.0);
-                ui.separator();
+                self.status_ui(ui, ctx);
 
                 // ---- listening ----
                 self.listen_ui(ui, ctx);
+                // Once there are results, they come first and the settings fold away below.
+                if has_results {
+                    ui.add_space(8.0);
+                    egui::CollapsingHeader::new(egui::RichText::new("Settings").color(theme::LABEL).size(14.0))
+                        .id_salt("settings")
+                        .default_open(false)
+                        .show(ui, |ui| self.settings_ui(ui));
+                }
                 ui.add_space(6.0);
             });
         });
 
         self.about_window(ctx);
+        if self.confirm_quit {
+            self.quit_dialog(ctx);
+        }
 
         if hovering && !self.busy {
             let screen = ctx.content_rect();
@@ -1088,7 +1304,7 @@ fn main() {
         "{APP_NAME} could not open its window - no graphics renderer worked.\n\n\
          OpenGL: {}\nDirect3D/Vulkan: {e}\n\n\
          Updating the graphics card driver (from the NVIDIA, AMD or Intel website) usually fixes this.\n\
-         The command-line version (vocal-splitter.exe) works without graphics.",
+         The command-line version (vocal-splitter-cli.exe) works without graphics.",
         if first.is_empty() { "(not tried)".to_string() } else { first }
     ));
 }

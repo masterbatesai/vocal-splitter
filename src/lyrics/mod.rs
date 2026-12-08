@@ -36,6 +36,7 @@ pub const LYRICS_MODELS: &[(&str, &str, &str, u32, &str)] = &[
 const SAMPLE_LEN: usize = 224;
 const TEMPERATURES: [f32; 6] = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
 const COMPRESSION_RATIO_THRESHOLD: f32 = 2.4;
+const SONG_COMPRESSION_RATIO_THRESHOLD: f32 = 3.0;
 const LOGPROB_THRESHOLD: f32 = -1.0;
 const NO_SPEECH_THRESHOLD: f32 = 0.6;
 /// first timestamp of a window may be at most 1.0 s
@@ -110,12 +111,21 @@ pub struct Settings {
     pub skip_silence: bool,
     /// drop empty lines and lines over silent vocals
     pub clean_up: bool,
+    /// changes for songs over plain openai-whisper decoding: don't skip windows
+    /// with singing, continue after the last line, second pass over missed singing
+    pub song_mode: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { temperatures: TEMPERATURES.to_vec(), skip_silence: true, clean_up: true }
+        Self { temperatures: TEMPERATURES.to_vec(), skip_silence: true, clean_up: true, song_mode: true }
     }
+}
+
+struct Window {
+    segments: Vec<Segment>,
+    /// mel frames to move on
+    advance: usize,
 }
 
 struct Decoded {
@@ -223,6 +233,7 @@ impl Transcriber {
         }
 
         // ---- windows
+        let song = settings.song_mode;
         let mut segments: Vec<Segment> = Vec::new();
         let mut seek = 0usize;
         while seek < content_frames {
@@ -232,61 +243,51 @@ impl Transcriber {
                 seek = next - 20;
             }
             let segment_size = N_FRAMES.min(content_frames - seek);
-            let time_offset = (seek * HOP) as f64 / SAMPLE_RATE as f64;
             let xa = self.model.encode(&window_tensor(seek)?)?;
             self.model.set_audio(&xa)?;
-            let r = self.decode_with_fallback(lang_token, &settings.temperatures)?;
+            let w = self.decode_window(seek, segment_size, lang_token, settings, &voiced)?;
             done += segment_size as f32 / N_FRAMES as f32;
             if !progress((done / total).min(0.99)) {
                 return Err(Cancelled.into());
             }
-
-            if r.no_speech_prob > NO_SPEECH_THRESHOLD && r.avg_logprob <= LOGPROB_THRESHOLD {
-                seek += segment_size;
-                continue;
-            }
-            let tb = self.tok.timestamp_begin;
-            let toks = &r.tokens;
-            let is_ts: Vec<bool> = toks.iter().map(|&t| t >= tb).collect();
-            let single_ending = is_ts.len() >= 2 && !is_ts[is_ts.len() - 2] && is_ts[is_ts.len() - 1];
-            let mut slices: Vec<usize> = (1..toks.len()).filter(|&i| is_ts[i - 1] && is_ts[i]).collect();
-            let before = segments.len();
-            if !slices.is_empty() {
-                if single_ending {
-                    slices.push(toks.len());
-                }
-                let mut last = 0;
-                for &cur in &slices {
-                    let s = &toks[last..cur];
-                    let start = time_offset + (s[0].saturating_sub(tb)) as f64 * TIME_PRECISION;
-                    let end = time_offset + (s[s.len() - 1].saturating_sub(tb)) as f64 * TIME_PRECISION;
-                    segments.push(Segment { start, end, text: self.tok.decode(s).trim().to_string() });
-                    last = cur;
-                }
-                let advance = if single_ending {
-                    segment_size
-                } else {
-                    (toks[last - 1].saturating_sub(tb) as usize) * 2
-                };
-                seek += if advance == 0 { segment_size } else { advance };
-            } else {
-                let mut duration = segment_size as f64 * HOP as f64 / SAMPLE_RATE as f64;
-                if let Some(&t) = toks.iter().rev().find(|&&t| t >= tb) {
-                    if t != tb {
-                        duration = (t - tb) as f64 * TIME_PRECISION;
-                    }
-                }
-                segments.push(Segment { start: time_offset, end: time_offset + duration, text: self.tok.decode(toks).trim().to_string() });
-                seek += segment_size;
-            }
-            for s in &segments[before..] {
+            for s in &w.segments {
                 if !s.text.is_empty() {
                     log(&format!("[{}] {}", lrc_time(s.start), s.text));
-                if std::env::var_os("VS_LYRICS_DEBUG").is_some() {
-                    log(&format!("  tokens {:?}", r.tokens));
-                }
                 }
             }
+            segments.extend(w.segments);
+            seek += w.advance;
+        }
+
+        // ---- second pass: singing that no line covers (Whisper sometimes stops
+        // early in a window or skips a passage), transcribed again on its own
+        if song {
+            let gaps = uncovered_singing(&voiced, &segments, content_frames);
+            if !gaps.is_empty() {
+                log(&format!("Checking {} part(s) with singing but no lyrics yet...", gaps.len()));
+            }
+            for (a, b) in gaps {
+                let seek = a.saturating_sub(20);
+                let segment_size = N_FRAMES.min(content_frames - seek);
+                let xa = self.model.encode(&window_tensor(seek)?)?;
+                self.model.set_audio(&xa)?;
+                let w = self.decode_window(seek, segment_size, lang_token, settings, &voiced)?;
+                let (ga, gb) = (a as f64 / 100.0 - 0.5, b as f64 / 100.0 + 0.5);
+                let mut added = 0;
+                for s in w.segments {
+                    let mid = (s.start + s.end) / 2.0;
+                    if mid >= ga && mid <= gb && !s.text.is_empty() {
+                        log(&format!("[{}] {}", lrc_time(s.start), s.text));
+                        segments.push(s);
+                        added += 1;
+                    }
+                }
+                let _ = added;
+                if !progress((done / total).min(0.99)) {
+                    return Err(Cancelled.into());
+                }
+            }
+            segments.sort_by(|x, y| x.start.total_cmp(&y.start));
         }
 
         if !settings.clean_up {
@@ -296,6 +297,13 @@ impl Transcriber {
         let dur = mono.len() as f64 / SAMPLE_RATE as f64;
         segments.retain(|s| s.text.chars().any(|c| c.is_alphanumeric()));
         segments.retain(|s| {
+            let fake = is_known_hallucination(&s.text);
+            if fake {
+                log(&format!("Removed a line the model made up: \"{}\"", s.text));
+            }
+            !fake
+        });
+        segments.retain(|s| {
             let a = ((s.start * 100.0) as usize).min(voiced.len());
             let b = ((s.end * 100.0).ceil() as usize).clamp(a, voiced.len());
             b > a && voiced[a..b].iter().filter(|&&v| v).count() * 5 >= b - a
@@ -303,23 +311,110 @@ impl Transcriber {
         for s in segments.iter_mut() {
             s.end = s.end.min(dur).max(s.start);
         }
+        if settings.song_mode {
+            segments = segments.into_iter().flat_map(split_sentences).collect();
+        }
         Ok(Lyrics { language: lang_code, model: self.id.clone(), segments })
     }
 
-    fn decode_with_fallback(&mut self, lang: u32, temperatures: &[f32]) -> Result<Decoded> {
-        let mut result = None;
+    /// Decode the window at `seek` (its audio already set on the model): the
+    /// lines found, and how far to move on.
+    fn decode_window(&mut self, seek: usize, segment_size: usize, lang: u32, settings: &Settings, voiced: &[bool]) -> Result<Window> {
+        let song = settings.song_mode;
+        let r = self.decode_with_fallback(lang, &settings.temperatures, song)?;
+        let window_end = (seek + segment_size).min(voiced.len());
+        let singing = |a: usize, b: usize| voiced[a.min(window_end)..b.min(window_end)].iter().filter(|&&v| v).count();
+        if std::env::var_os("VS_LYRICS_DEBUG").is_some() {
+            eprintln!(
+                "  window {:.1}s: no_speech {:.2} logprob {:.2} compression {:.2} tokens {}",
+                seek as f64 / 100.0, r.no_speech_prob, r.avg_logprob, r.compression_ratio, r.tokens.len()
+            );
+        }
+        if r.no_speech_prob > NO_SPEECH_THRESHOLD && r.avg_logprob <= LOGPROB_THRESHOLD {
+            // Whisper thinks there's no speech. Over music, sung parts often get
+            // this too, so in songs trust the vocals track when it clearly has singing.
+            let n = singing(seek, window_end);
+            if !song || n < 300 || n * 4 < segment_size {
+                return Ok(Window { segments: vec![], advance: segment_size });
+            }
+        }
+        let tb = self.tok.timestamp_begin;
+        let toks = &r.tokens;
+        let time_offset = (seek * HOP) as f64 / SAMPLE_RATE as f64;
+        let is_ts: Vec<bool> = toks.iter().map(|&t| t >= tb).collect();
+        let single_ending = is_ts.len() >= 2 && !is_ts[is_ts.len() - 2] && is_ts[is_ts.len() - 1];
+        let mut slices: Vec<usize> = (1..toks.len()).filter(|&i| is_ts[i - 1] && is_ts[i]).collect();
+        let mut segments = Vec::new();
+        let advance;
+        if !slices.is_empty() {
+            if single_ending {
+                slices.push(toks.len());
+            }
+            let mut last = 0;
+            for &cur in &slices {
+                let s = &toks[last..cur];
+                let start = time_offset + (s[0].saturating_sub(tb)) as f64 * TIME_PRECISION;
+                let end = time_offset + (s[s.len() - 1].saturating_sub(tb)) as f64 * TIME_PRECISION;
+                segments.push(Segment { start, end, text: self.tok.decode(s).trim().to_string() });
+                last = cur;
+            }
+            let last_ts = (toks[toks.len() - 1].saturating_sub(tb) as usize) * 2;
+            advance = if single_ending {
+                // openai-whisper moves on by the whole window here. In songs, only
+                // do that if there's no more singing after the last line; otherwise
+                // continue from the end of the last line, so later lines aren't lost.
+                if song && last_ts >= 100 && singing(seek + last_ts, window_end) >= 200 {
+                    last_ts
+                } else {
+                    segment_size
+                }
+            } else {
+                (toks[last - 1].saturating_sub(tb) as usize) * 2
+            };
+        } else {
+            let mut duration = segment_size as f64 * HOP as f64 / SAMPLE_RATE as f64;
+            if let Some(&t) = toks.iter().rev().find(|&&t| t >= tb) {
+                if t != tb {
+                    duration = (t - tb) as f64 * TIME_PRECISION;
+                }
+            }
+            segments.push(Segment { start: time_offset, end: time_offset + duration, text: self.tok.decode(toks).trim().to_string() });
+            advance = segment_size;
+        }
+        if song && r.no_speech_prob > NO_SPEECH_THRESHOLD {
+            // When Whisper thinks there's no speech, a word or two on its own is
+            // almost always made up ("you", "Thank you.").
+            segments.retain(|s| s.text.split_whitespace().count() >= 3);
+        }
+        Ok(Window { segments, advance: if advance == 0 { segment_size } else { advance } })
+    }
+
+    fn decode_with_fallback(&mut self, lang: u32, temperatures: &[f32], song: bool) -> Result<Decoded> {
+        // Song lyrics repeat (choruses), so text has to repeat more before it
+        // counts as the model being stuck in a loop.
+        let max_ratio = if song { SONG_COMPRESSION_RATIO_THRESHOLD } else { COMPRESSION_RATIO_THRESHOLD };
+        let mut tries: Vec<Decoded> = Vec::new();
         for (i, &t) in temperatures.iter().enumerate() {
             let r = self.decode(lang, t, i as u64)?;
-            let mut fallback = r.compression_ratio > COMPRESSION_RATIO_THRESHOLD || r.avg_logprob < LOGPROB_THRESHOLD;
+            let mut fallback = r.compression_ratio > max_ratio || r.avg_logprob < LOGPROB_THRESHOLD;
             if r.no_speech_prob > NO_SPEECH_THRESHOLD && r.avg_logprob < LOGPROB_THRESHOLD {
                 fallback = false; // silence: don't retry
             }
-            result = Some(r);
+            tries.push(r);
             if !fallback {
-                break;
+                return Ok(tries.pop().unwrap());
             }
         }
-        Ok(result.unwrap())
+        if !song {
+            return Ok(tries.pop().unwrap()); // openai-whisper keeps the last try
+        }
+        // None was good: keep the most likely one that isn't a loop. Random
+        // sampling at high temperatures tends to drop and garble lines.
+        let best = (0..tries.len())
+            .filter(|&i| tries[i].compression_ratio <= max_ratio)
+            .max_by(|&a, &b| tries[a].avg_logprob.total_cmp(&tries[b].avg_logprob))
+            .unwrap_or(0);
+        Ok(tries.swap_remove(best))
     }
 
     fn decode(&mut self, lang: u32, temperature: f32, seed: u64) -> Result<Decoded> {
@@ -401,6 +496,46 @@ impl Transcriber {
             logits[..tb].fill(ninf);
         }
     }
+}
+
+/// Text Whisper is known to invent where there's no speech: subtitle credits and
+/// video sign-offs it learned from internet videos (for example
+/// "Субтитры сделал DimaTorzok" or "Thanks for watching!").
+pub fn is_known_hallucination(text: &str) -> bool {
+    let t = text.to_lowercase();
+    // anywhere in the line
+    const CONTAINS: &[&str] = &[
+        "dimatorzok",
+        "amara.org",
+        "субтитры сделал",
+        "субтитры создавал",
+        "субтитры делал",
+        "субтитры подготовил",
+        "редактор субтитров",
+        "корректор а.",
+        "thanks for watching",
+        "thank you for watching",
+        "спасибо за просмотр",
+        "подписывайтесь на канал",
+        "izlediğiniz için teşekkür",
+        "altyazı m.k",
+        "altyazılar",
+        "untertitel",
+        "sous-titres",
+        "sottotitoli",
+        "napisy stworzone",
+        "ご視聴ありがとうございました",
+        "字幕由",
+        "字幕志愿者",
+        "mbc 뉴스",
+    ];
+    if CONTAINS.iter().any(|p| t.contains(p)) {
+        return true;
+    }
+    // the whole line, ignoring punctuation
+    let bare: String = t.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect();
+    const WHOLE: &[&str] = &["продолжение следует", "to be continued", "please subscribe", "subscribe to my channel"];
+    WHOLE.contains(&bare.split_whitespace().collect::<Vec<_>>().join(" ").as_str())
 }
 
 fn argmax(x: &[f32]) -> u32 {
@@ -507,6 +642,68 @@ pub fn voice_activity(audio: &[f32]) -> Vec<bool> {
     v
 }
 
+/// One line per sentence: Whisper often puts two sung lines in one segment
+/// ("Line one. Line two."). The time is shared out by length.
+fn split_sentences(s: Segment) -> Vec<Segment> {
+    let chars: Vec<char> = s.text.chars().collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        cur.push(c);
+        let end_mark = matches!(c, '.' | '!' | '?' | '…' | '。' | '！' | '？');
+        let next_starts = chars.get(i + 1).map(|n| n.is_whitespace()).unwrap_or(false)
+            && chars[i + 1..].iter().find(|c| !c.is_whitespace()).map(|c| !c.is_lowercase()).unwrap_or(false);
+        if end_mark && next_starts && cur.trim().chars().filter(|c| c.is_alphanumeric()).count() >= 6 {
+            parts.push(cur.trim().to_string());
+            cur.clear();
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur.trim().to_string());
+    }
+    if parts.len() < 2 {
+        return vec![s];
+    }
+    let total: usize = parts.iter().map(|p| p.chars().count()).sum();
+    let span = s.end - s.start;
+    let mut t = s.start;
+    parts
+        .into_iter()
+        .map(|p| {
+            let d = span * p.chars().count() as f64 / total as f64;
+            let seg = Segment { start: t, end: t + d, text: p };
+            t += d;
+            seg
+        })
+        .collect()
+}
+
+/// Runs of singing (frame ranges, at least 1.5 s) that no line covers.
+fn uncovered_singing(voiced: &[bool], segments: &[Segment], frames: usize) -> Vec<(usize, usize)> {
+    let mut covered = vec![false; frames.min(voiced.len())];
+    for s in segments.iter().filter(|s| s.text.chars().any(|c| c.is_alphanumeric())) {
+        let a = ((s.start * 100.0) as usize).min(covered.len());
+        let b = ((s.end * 100.0).ceil() as usize + 30).min(covered.len());
+        covered[a.saturating_sub(30)..b].fill(true);
+    }
+    let mut gaps = Vec::new();
+    let mut i = 0;
+    while i < covered.len() {
+        if voiced[i] && !covered[i] {
+            let a = i;
+            while i < covered.len() && voiced[i] && !covered[i] {
+                i += 1;
+            }
+            if i - a >= 150 {
+                gaps.push((a, i));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    gaps
+}
+
 // ---------------------------------------------------------------- output
 
 /// `mm:ss.xx`, as used in .lrc files
@@ -592,6 +789,29 @@ mod tests {
         assert_eq!(to_text(&l), "one\ntwo\n\nthree\n");
         let lrc = to_lrc(&l, "Song");
         assert!(lrc.contains("[00:01.00]one\n[00:03.00]two\n[00:04.00]\n[00:10.00]three\n[00:11.00]\n"), "{lrc}");
+    }
+
+    #[test]
+    fn splits_sentences() {
+        let s = Segment { start: 10.0, end: 20.0, text: "Oh my heart is calling. Every night I'm falling.".into() };
+        let v = split_sentences(s);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].text, "Oh my heart is calling.");
+        assert_eq!(v[1].text, "Every night I'm falling.");
+        assert!((v[1].start - 14.9).abs() < 0.1 && (v[1].end - 20.0).abs() < 1e-9);
+        // abbreviations / short bits and lowercase continuations stay together
+        let s = Segment { start: 0.0, end: 4.0, text: "Mr. Smith went... and then he left.".into() };
+        assert_eq!(split_sentences(s).len(), 1);
+    }
+
+    #[test]
+    fn known_made_up_lines() {
+        for t in ["Субтитры сделал DimaTorzok", "Субтитры создавал DimaTorzok", "Thanks for watching!", "Продолжение следует...", "Редактор субтитров А.Семкин Корректор А.Егорова"] {
+            assert!(is_known_hallucination(t), "{t}");
+        }
+        for t in ["И через десять лет всё повторило.", "Thank you, my love", "Продолжение следует за тобой", "Sabah tezdən dənizin sahilində gəzirdim"] {
+            assert!(!is_known_hallucination(t), "{t}");
+        }
     }
 
     #[test]

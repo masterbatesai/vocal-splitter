@@ -1,10 +1,10 @@
-//! Command-line interface: `vocal-splitter song.mp3 [more...] [options]`
+//! Command-line interface: `vocal-splitter-cli song.mp3 [more...] [options]`
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use vocal_splitter::audio::Format;
 use vocal_splitter::hub::MODELS;
@@ -12,10 +12,10 @@ use vocal_splitter::lyrics::{self, Transcriber};
 use vocal_splitter::separate::{collect_audio_files, fmt_time, output_dir, song_base_name, JobOptions, Mode, Separator};
 
 #[derive(Parser)]
-#[command(name = "vocal-splitter", version, about = "Separate vocals from songs with the Demucs AI model")]
+#[command(name = "vocal-splitter-cli", version, about = "Separate vocals from songs with the Demucs AI model")]
 struct Args {
     /// Songs or folders of songs
-    #[arg(required = true)]
+    #[arg(required_unless_present = "delete_models")]
     files: Vec<PathBuf>,
     /// htdemucs_ft (best, default), htdemucs (fast) or htdemucs_6s (6 stems)
     #[arg(short, long, default_value = "htdemucs_ft")]
@@ -48,6 +48,9 @@ struct Args {
     /// Language of the lyrics, e.g. en, az, ru, tr (default: detect)
     #[arg(long)]
     language: Option<String>,
+    /// Delete the downloaded AI models (for example before removing the app), then exit
+    #[arg(long)]
+    delete_models: bool,
 }
 
 fn main() {
@@ -59,6 +62,16 @@ fn main() {
 
 fn run() -> Result<()> {
     let args = Args::parse();
+    if args.delete_models {
+        let dir = vocal_splitter::hub::cache_root();
+        if !dir.exists() {
+            println!("No downloaded models in {}", dir.display());
+            return Ok(());
+        }
+        std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
+        println!("Deleted the downloaded AI models in {}", dir.display());
+        return Ok(());
+    }
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().ok();
     }

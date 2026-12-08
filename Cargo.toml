@@ -1,6 +1,6 @@
 [package]
 name = "vocal-splitter"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "Separate vocals from songs with the Demucs AI model, in pure Rust"
 license = "MIT"
@@ -15,7 +15,7 @@ name = "VocalSplitter"
 path = "src/bin/gui/main.rs"
 
 [[bin]]
-name = "vocal-splitter"
+name = "vocal-splitter-cli"
 path = "src/bin/cli.rs"
 
 [dependencies]
@@ -35,7 +35,7 @@ ureq = "2"
 dirs = "6"
 clap = { version = "4", features = ["derive"] }
 rand = "0.9"
-eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wgpu", "wayland", "x11"] }
+eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu", "wayland", "x11"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 rayon = "1.12"
 gemm = "0.19"
