@@ -4,7 +4,8 @@ A single-file app that separates the vocals from any song, using the
 **Demucs** AI model (HTDemucs) re-implemented in Rust. No Python, nothing to
 install once it's built. You get two files for each song: the **vocals** and
 the **instrumental**. It can also split all the stems: drums, bass, other, and,
-with the 6-stem model, guitar and piano.
+with the 6-stem model, guitar and piano. It can also write out the **lyrics** from
+the separated vocals, as plain text and as a timed `.lrc` file, with OpenAI's **Whisper**.
 
 The Rust code produces the same output as the original PyTorch Demucs: the
 test suite compares them, and they agree to about 125 dB (the level of float32
@@ -60,11 +61,37 @@ and *Quiet vocals*. The app remembers your slider settings.
 Songs you listen to are kept in memory, about 40 MB per part for a 4-minute song.
 **Remove** frees a song's memory.
 
+### Lyrics (text + .lrc)
+
+Under **Lyrics**, click **Transcribe Lyrics** to turn the song's separated vocals into text.
+The text appears in the app, and **Save .txt + .lrc** writes two files into the song's folder:
+
+- `<song> (Lyrics).txt`: the lyrics, with a blank line between verses.
+- `<song>.lrc`: the same lines with timestamps (`[01:23.45]`), so music players that support
+  synced lyrics show each line as it's sung. Put it next to the song with the same name.
+
+Tick **Also transcribe the lyrics after separating** to do it for every song automatically.
+With *Also save the separated parts automatically* on, the two files are saved too.
+
+The **Lyrics Model** setting only changes the text. It has nothing to do with how well the
+vocals are separated, which is set by **Separation Quality**:
+
+| Lyrics model | What it is |
+|---|---|
+| **Accurate text (slower)** | Whisper large-v3-turbo: the fewest misheard words. 1.6 GB download (once), about 4 GB of memory. |
+| **Fast text (quicker)** | Whisper small: several times faster, but mishears more. 1 GB download (once), about 1.5 GB of memory. |
+
+**Lyrics Language** is detected automatically; choose it yourself if the detection is wrong.
+Sung lyrics are harder than speech, so expect some misheard words, especially with fast rap,
+heavy effects or many backing vocals. Parts where the vocals are silent are skipped, which
+stops the model from making up text during instrumental breaks. English, Russian and Turkish
+work well; Azerbaijani works, but with more mistakes.
+
 | Setting | What it does |
 |---|---|
-| **Quality: Best** (`htdemucs_ft`) | Cleanest vocals. Runs 4 specialised models (336 MB download, once). |
-| **Quality: Fast** (`htdemucs`) | One model, about 4× quicker (84 MB). |
-| **Quality: 6 stems** (`htdemucs_6s`) | Also splits guitar and piano (55 MB). |
+| **Separation Quality: Best** (`htdemucs_ft`) | Cleanest vocals. Runs 4 specialised models (336 MB download, once). |
+| **Separation Quality: Fast** (`htdemucs`) | One model, about 4× quicker (84 MB). |
+| **Separation Quality: 6 stems** (`htdemucs_6s`) | Also splits guitar and piano (55 MB). |
 | **Faster: instrumental = song minus vocals** | With *Best*, only runs the vocals model: about 4× faster. Any vocal the model misses stays in the instrumental. |
 | **Format** | 24-bit WAV or 320 kbps MP3 |
 
@@ -89,6 +116,8 @@ vocal-splitter song.mp3                        # vocals + instrumental, best qua
 vocal-splitter "C:\Music\Album" -o out --mp3   # whole folder, MP3 output
 vocal-splitter song.mp3 -m htdemucs --minus    # quickest
 vocal-splitter song.mp3 --stems -m htdemucs_6s # 6 stems
+vocal-splitter song.mp3 --lyrics accurate      # also write the lyrics (.txt + .lrc)
+vocal-splitter song.mp3 --lyrics fast --language az
 vocal-splitter --help
 ```
 
@@ -104,6 +133,7 @@ vocal-splitter --help
 | `src/hub.rs` | Loading `.safetensors` models and downloading them from Hugging Face |
 | `src/audio.rs` | Decoding (symphonia), resampling (rubato), WAV/MP3 writing |
 | `src/player.rs` | In-app playback with live per-part volume (cpal) |
+| `src/lyrics/` | Whisper lyrics transcription: log-mel spectrogram, the encoder/decoder with a key/value cache, the tokenizer, and the decoding loop of openai-whisper's `transcribe()` (timestamps, temperature fallback), plus skipping silent vocals and writing `.txt`/`.lrc` |
 | `src/bin/gui/main.rs`, `src/bin/cli.rs` | The app window (egui) and the command-line tool |
 | `src/bin/gui/theme.rs`, `src/logo.rs` | The retro look: steel-bordered black fields, segmented progress strip, and the halftone chrome logo (drawn by code at the window's exact pixel size) |
 
@@ -119,8 +149,19 @@ cargo run --release --example parity -- t real t/mix.f32 t/rust.f32 2
 python tools/compare.py t/ref.f32 t/rust.f32 4      # prints SNR per source (expect ~125 dB)
 ```
 
+For the lyrics engine you need `openai-whisper` and `transformers`:
+
+```
+mkdir w && cd w && python ../tools/whisper_ref.py && cd ..   # random-weight Whisper + PyTorch reference
+cargo run --release --example whisper_check -- w w/tiny16_fp16  # mel, encoder, decoder (expect ~125 dB)
+cargo run --release --example whisper_run -- w/tiny16 w/audio16.wav es --plain | grep SEG > rust.txt
+python tools/whisper_openai_run.py w/tiny16 w/audio16.wav es | grep SEG > openai.txt  # same as openai-whisper
+```
+
 The logo font is **Russo One** by Jovanny Lemonad, under the SIL Open Font License
 (`assets/RussoOne-OFL.txt`). On Windows the interface uses Tahoma Bold from your system.
 
 Demucs is by Alexandre Défossez / Meta AI (MIT licence). The model weights are
-downloaded from <https://huggingface.co/adefossez>.
+downloaded from <https://huggingface.co/adefossez>. Whisper is by OpenAI (MIT licence); its
+weights are downloaded from <https://huggingface.co/openai>, and its tokenizer vocabulary is
+built into the app (`assets/whisper-multilingual-vocab.bin`, from openai-whisper).

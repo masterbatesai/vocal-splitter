@@ -29,6 +29,7 @@ fn load_fonts(ctx: &egui::Context) {
     ];
     let mut have_prop = false;
     let mut have_mono = false;
+    let mut prop_name = None;
     for (path, family) in candidates {
         let taken = match family {
             FontFamily::Proportional => &mut have_prop,
@@ -40,9 +41,17 @@ fn load_fonts(ctx: &egui::Context) {
         if let Ok(bytes) = std::fs::read(path) {
             let name = format!("sys-{path}");
             fonts.font_data.insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
-            fonts.families.entry(family.clone()).or_default().insert(0, name);
+            fonts.families.entry(family.clone()).or_default().insert(0, name.clone());
+            if *family == FontFamily::Proportional {
+                prop_name = Some(name);
+            }
             *taken = true;
         }
+    }
+    // Letters the monospace fonts lack (for example the Azerbaijani "ə" in song
+    // names and lyrics) come from the system's proportional font instead.
+    if let Some(name) = prop_name {
+        fonts.families.entry(FontFamily::Monospace).or_default().push(name);
     }
     ctx.set_fonts(fonts);
 }

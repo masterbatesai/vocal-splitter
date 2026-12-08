@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use vocal_splitter::apply::Cancelled;
 use vocal_splitter::audio::{self, Format, AUDIO_EXTENSIONS};
 use vocal_splitter::hub::MODELS;
+use vocal_splitter::lyrics::{self, Lyrics, Transcriber, LANGUAGES, LYRICS_MODELS};
 use vocal_splitter::player::{Player, Track};
 use vocal_splitter::separate::{
     collect_audio_files, fmt_time, output_dir, song_base_name, JobOptions, Mode, Separator, APP_NAME,
@@ -27,7 +28,12 @@ enum Ev {
     Progress(f32),
     Download(u64, u64),
     Track(Arc<Track>),
+    /// new status line and progress label, progress reset
+    Stage(String, String),
+    Lyrics(PathBuf, Lyrics),
     Finished(usize, usize, bool),
+    /// a lyrics job ended, with this status
+    Done(String),
     Error(String),
 }
 
@@ -42,6 +48,12 @@ struct Settings {
     out_dir: String,
     /// Volume per stem name (in %), e.g. "Vocals" -> 20
     volumes: HashMap<String, f32>,
+    /// lyrics: "accurate" or "fast"
+    lyrics_model: String,
+    /// language code, or "auto"
+    lyrics_language: String,
+    /// transcribe every song right after separating it
+    auto_lyrics: bool,
 }
 
 impl Default for Settings {
@@ -55,6 +67,9 @@ impl Default for Settings {
             save_files: false,
             out_dir: base.join(APP_NAME).to_string_lossy().into_owned(),
             volumes: HashMap::new(),
+            lyrics_model: LYRICS_MODELS[0].0.into(),
+            lyrics_language: "auto".into(),
+            auto_lyrics: false,
         }
     }
 }
@@ -91,6 +106,59 @@ fn mb(bytes: usize) -> String {
     format!("{:.0} MB", bytes as f64 / 1e6)
 }
 
+/// Transcribe a separated song's vocals, loading (or downloading) the lyrics model first if needed.
+fn run_lyrics(
+    engine: &Mutex<Option<Transcriber>>,
+    model: &str,
+    language: &str,
+    track: &Track,
+    cancel: &AtomicBool,
+    send: &dyn Fn(Ev),
+) -> anyhow::Result<Lyrics> {
+    let vi = track
+        .labels
+        .iter()
+        .position(|l| l == "Vocals")
+        .ok_or_else(|| anyhow::anyhow!("this song has no vocals part"))?;
+    let mut guard = engine.lock().unwrap();
+    if guard.as_ref().map(|t| t.id != model).unwrap_or(true) {
+        *guard = None;
+        send(Ev::Log(format!("Loading the {} lyrics model (downloaded once, the first time)...", lyrics::model_short_name(model))));
+        let mut last_pct = u64::MAX;
+        let t = Transcriber::load(model, None, &mut |d, t| {
+            let pct = if t > 0 { d * 1000 / t } else { 0 };
+            if pct != last_pct {
+                last_pct = pct;
+                send(Ev::Download(d, t));
+            }
+            !cancel.load(Ordering::SeqCst)
+        })?;
+        *guard = Some(t);
+    }
+    let tr = guard.as_mut().unwrap();
+    send(Ev::Stage(format!("Lyrics: {}", track.name), String::new()));
+    send(Ev::Log(format!("Transcribing the lyrics of {} with the {} model...", track.name, lyrics::model_short_name(model))));
+    let lang = (language != "auto").then_some(language);
+    let t0 = Instant::now();
+    let l = tr.transcribe(
+        &track.stem_planar(vi),
+        track.samplerate,
+        lang,
+        &mut |p| {
+            send(Ev::Progress(p));
+            !cancel.load(Ordering::SeqCst)
+        },
+        &mut |m| send(Ev::Log(m.to_string())),
+    )?;
+    send(Ev::Log(format!(
+        "Lyrics done in {}: {} lines ({}).",
+        fmt_time(t0.elapsed().as_secs_f64()),
+        l.segments.len(),
+        l.language_name()
+    )));
+    Ok(l)
+}
+
 struct App {
     files: Vec<PathBuf>,
     settings: Settings,
@@ -103,6 +171,9 @@ struct App {
     progress_text: String,
     log: Vec<String>,
     engine: Arc<Mutex<Option<Separator>>>,
+    lyrics_engine: Arc<Mutex<Option<Transcriber>>>,
+    /// transcribed lyrics by song file
+    lyrics: HashMap<PathBuf, Lyrics>,
     song_started: Instant,
     // listening
     results: Vec<Arc<Track>>,
@@ -133,6 +204,8 @@ impl App {
                 rayon::current_num_threads()
             )],
             engine: Arc::new(Mutex::new(None)),
+            lyrics_engine: Arc::new(Mutex::new(None)),
+            lyrics: HashMap::new(),
             song_started: Instant::now(),
             results: Vec::new(),
             selected: None,
@@ -203,6 +276,10 @@ impl App {
         let model = self.settings.model.clone();
         let opts = self.job_options();
         let save_files = self.settings.save_files;
+        let auto_lyrics = self.settings.auto_lyrics;
+        let lyrics_model = self.settings.lyrics_model.clone();
+        let lyrics_language = self.settings.lyrics_language.clone();
+        let lyrics_engine = self.lyrics_engine.clone();
         self.busy = true;
         self.progress = 0.0;
         self.cancel.store(false, Ordering::SeqCst);
@@ -264,9 +341,25 @@ impl App {
                                     Err(e) => send(Ev::Log(format!("Could not save files for {name}: {e:#}"))),
                                 }
                             }
-                            let track = Track::new(name.clone(), f.clone(), &outputs, sep.bag.samplerate());
+                            let track = Arc::new(Track::new(name.clone(), f.clone(), &outputs, sep.bag.samplerate()));
+                            drop(outputs);
                             send(Ev::Log(format!("Done in {took} - ready to listen ({} in memory).", mb(track.memory()))));
-                            send(Ev::Track(Arc::new(track)));
+                            send(Ev::Track(track.clone()));
+                            if auto_lyrics {
+                                match run_lyrics(&lyrics_engine, &lyrics_model, &lyrics_language, &track, &cancel, &send) {
+                                    Ok(l) => {
+                                        if save_files {
+                                            match lyrics::save(&l, &output_dir(f, opts.out_root.as_deref()), &song_base_name(f)) {
+                                                Ok((_, lrc)) => send(Ev::Log(format!("Saved the lyrics (.txt + .lrc) to {}", lrc.parent().unwrap_or(Path::new("")).display()))),
+                                                Err(e) => send(Ev::Log(format!("Could not save the lyrics: {e:#}"))),
+                                            }
+                                        }
+                                        send(Ev::Lyrics(f.clone(), l));
+                                    }
+                                    Err(e) if e.chain().any(|c| c.is::<Cancelled>()) => break,
+                                    Err(e) => send(Ev::Log(format!("Lyrics FAILED on {name}: {e:#}"))),
+                                }
+                            }
                         }
                         Err(e) if e.chain().any(|c| c.is::<Cancelled>()) => break,
                         Err(e) => send(Ev::Log(format!("FAILED on {name}: {e:#}"))),
@@ -306,12 +399,30 @@ impl App {
                     let el = self.song_started.elapsed().as_secs_f64();
                     let eta = if p > 0.03 { format!(" - about {} left", fmt_time(el * (1.0 - p as f64) / p as f64)) } else { String::new() };
                     let head = self.progress_text.split(" - ").next().unwrap_or("").to_string();
-                    self.progress_text = format!("{head} - {:.0}%{eta}", p * 100.0);
+                    self.progress_text = if head.is_empty() || head.ends_with('%') {
+                        format!("{:.0}%{eta}", p * 100.0)
+                    } else {
+                        format!("{head} - {:.0}%{eta}", p * 100.0)
+                    };
                 }
                 Ev::Download(d, t) => {
                     self.status = "Downloading the AI model (first time only)...".into();
                     self.progress = if t > 0 { d as f32 / t as f32 } else { 0.0 };
                     self.progress_text = format!("{:.0} of {:.0} MB", d as f64 / 1e6, t as f64 / 1e6);
+                }
+                Ev::Stage(status, head) => {
+                    self.status = status;
+                    self.progress = 0.0;
+                    self.progress_text = head;
+                    self.song_started = Instant::now();
+                }
+                Ev::Lyrics(song, l) => {
+                    self.lyrics.insert(song, l);
+                }
+                Ev::Done(status) => {
+                    self.busy = false;
+                    self.status = status;
+                    self.progress_text.clear();
                 }
                 Ev::Track(t) => {
                     self.results.push(t);
@@ -427,6 +538,115 @@ impl App {
             open_in_file_manager(&dir);
             Ok(format!("Saved {} files to {}", t.labels.len(), dir.display()))
         });
+    }
+
+    fn start_lyrics(&mut self, ctx: &egui::Context, track: Arc<Track>) {
+        save_settings(&self.settings);
+        self.busy = true;
+        self.progress = 0.0;
+        self.cancel.store(false, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
+        let engine = self.lyrics_engine.clone();
+        let model = self.settings.lyrics_model.clone();
+        let language = self.settings.lyrics_language.clone();
+        let save_to = self.settings.save_files.then(|| self.job_options().out_root).flatten();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let send = |e: Ev| {
+                let _ = tx.send(e);
+                ctx.request_repaint();
+            };
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| run_lyrics(&engine, &model, &language, &track, &cancel, &send)));
+            match res {
+                Ok(Ok(l)) => {
+                    if let Some(root) = save_to {
+                        match lyrics::save(&l, &output_dir(&track.song, Some(&root)), &song_base_name(&track.song)) {
+                            Ok((_, lrc)) => send(Ev::Log(format!("Saved the lyrics (.txt + .lrc) to {}", lrc.parent().unwrap_or(Path::new("")).display()))),
+                            Err(e) => send(Ev::Log(format!("Could not save the lyrics: {e:#}"))),
+                        }
+                    }
+                    let n = l.segments.len();
+                    send(Ev::Lyrics(track.song.clone(), l));
+                    send(Ev::Done(if n == 0 { "No lyrics found - is there singing in this song?".into() } else { format!("Lyrics ready: {n} lines - see below.") }));
+                }
+                Ok(Err(e)) if e.chain().any(|c| c.is::<Cancelled>()) => {
+                    send(Ev::Log("Cancelled.".into()));
+                    send(Ev::Done("Cancelled.".into()));
+                }
+                Ok(Err(e)) => {
+                    send(Ev::Log(format!("Lyrics FAILED: {e:#}")));
+                    send(Ev::Done("Could not write out the lyrics - see the log below.".into()));
+                }
+                Err(_) => send(Ev::Error("internal error - please report it".into())),
+            }
+        });
+    }
+
+    fn save_lyrics(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.player.track() else { return };
+        let Some(l) = self.lyrics.get(&t.song).cloned() else { return };
+        let dir = output_dir(&t.song, self.job_options().out_root.as_deref());
+        let _ = ctx;
+        match lyrics::save(&l, &dir, &song_base_name(&t.song)) {
+            Ok((txt, lrc)) => {
+                self.log.push(format!("Saved {} and {}", txt.display(), lrc.file_name().unwrap_or_default().to_string_lossy()));
+                open_in_file_manager(&dir);
+            }
+            Err(e) => self.log.push(format!("Could not save the lyrics: {e:#}")),
+        }
+    }
+
+    fn lyrics_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, track: &Arc<Track>) {
+        theme::label(ui, "Lyrics:");
+        let has_vocals = track.labels.iter().any(|l| l == "Vocals");
+        let have = self.lyrics.get(&track.song).cloned();
+        theme::field_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match &have {
+                Some(l) if !l.segments.is_empty() => {
+                    ui.label(
+                        egui::RichText::new(format!("{} - {} lines - {}", l.language_name(), l.segments.len(), lyrics::model_label(&l.model)))
+                            .color(theme::STEEL_DIM),
+                    );
+                    let text = lyrics::to_text(l);
+                    egui::ScrollArea::vertical().id_salt("lyrics").max_height(240.0).min_scrolled_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text.as_str())
+                                .frame(false)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(text.lines().count().clamp(3, 12)),
+                        );
+                    });
+                }
+                Some(_) => {
+                    ui.label(egui::RichText::new("No lyrics were found in this song's vocals.").color(theme::STEEL_DIM));
+                }
+                None => {
+                    let msg = if has_vocals {
+                        "Turn the vocals into text: a plain .txt and a timed .lrc file for music players."
+                    } else {
+                        "This result has no vocals part."
+                    };
+                    ui.label(egui::RichText::new(msg).color(theme::STEEL_DIM));
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let can_run = !self.busy && has_vocals;
+        let found = have.as_ref().map(|l| !l.segments.is_empty()).unwrap_or(false);
+        let first = if have.is_some() { "Transcribe Again" } else { "Transcribe Lyrics" };
+        match theme::button_row(ui, &[(first, can_run), ("Copy Text", found), ("Save .txt + .lrc", found)]) {
+            Some(0) => self.start_lyrics(ctx, track.clone()),
+            Some(1) => {
+                if let Some(l) = &have {
+                    ctx.copy_text(lyrics::to_text(l));
+                    self.log.push("Lyrics copied to the clipboard.".into());
+                }
+            }
+            Some(2) => self.save_lyrics(ctx),
+            _ => {}
+        }
     }
 
     fn run_export(&mut self, ctx: &egui::Context, job: impl FnOnce() -> anyhow::Result<String> + Send + 'static) {
@@ -555,6 +775,8 @@ impl App {
             Some(1) => self.save_stems(ctx),
             _ => {}
         }
+        ui.add_space(6.0);
+        self.lyrics_ui(ui, ctx, &track);
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
@@ -568,10 +790,11 @@ impl App {
                 ui.set_width(380.0);
                 ui.label(egui::RichText::new(format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION"))).size(18.0).strong());
                 ui.add_space(4.0);
-                ui.label("Separates vocals from songs with the Demucs (HTDemucs) AI model, rewritten in pure Rust.");
+                ui.label("Separates vocals from songs with the Demucs (HTDemucs) AI model, rewritten in pure Rust, and writes out the lyrics with Whisper.");
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Credits").color(theme::ACCENT));
                 ui.label("Demucs model & weights: Alexandre Défossez / Meta AI (MIT licence)");
+                ui.label("Lyrics: Whisper model & tokenizer by OpenAI (MIT licence)");
                 ui.label("Logo font: Russo One by Jovanny Lemonad (SIL Open Font License)");
                 ui.label("Built with candle, egui, symphonia, rubato, cpal and LAME.");
                 ui.add_space(6.0);
@@ -651,7 +874,7 @@ impl eframe::App for App {
 
                 ui.add_enabled_ui(!self.busy, |ui| {
                     // ---- quality / mode ----
-                    theme::label(ui, "Quality:");
+                    theme::label(ui, "Separation Quality:");
                     let w = ui.available_width();
                     egui::ComboBox::from_id_salt("model").width(w).selected_text(self.model_label()).show_ui(ui, |ui| {
                         for (name, label, size) in MODELS {
@@ -680,6 +903,47 @@ impl eframe::App for App {
                         .on_hover_text("Only runs the vocals part of the model (about 4x faster with Best quality).\nAny vocal the model misses stays in the instrumental.");
                     ui.checkbox(&mut self.settings.save_files, "Also save the separated parts automatically")
                         .on_hover_text("Off: just listen in the app, and save only what you want with the buttons below.");
+
+                    // ---- lyrics ----
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.columns(2, |cols| {
+                        let cw0 = cols[0].available_width();
+                        theme::label(&mut cols[0], "Lyrics Model (text only):");
+                        let current = lyrics::model_label(&self.settings.lyrics_model);
+                        egui::ComboBox::from_id_salt("lyrics_model").width(cw0 - 8.0).selected_text(current).show_ui(&mut cols[0], |ui| {
+                            for (id, label, _, size, about) in LYRICS_MODELS {
+                                ui.selectable_value(&mut self.settings.lyrics_model, id.to_string(), *label)
+                                    .on_hover_text(format!("{about}\nAbout {:.1} GB download, once.", *size as f64 / 1000.0));
+                            }
+                        });
+                        let cw1 = cols[1].available_width();
+                        theme::label(&mut cols[1], "Lyrics Language:");
+                        let langs: Vec<(&str, &str)> = LANGUAGES
+                            .iter()
+                            .filter(|l| !(self.settings.lyrics_model == "fast" && l.0 == "yue"))
+                            .cloned()
+                            .collect();
+                        if self.settings.lyrics_language != "auto" && !langs.iter().any(|l| l.0 == self.settings.lyrics_language) {
+                            self.settings.lyrics_language = "auto".into();
+                        }
+                        let shown = if self.settings.lyrics_language == "auto" { "Detect automatically" } else { lyrics::language_name(&self.settings.lyrics_language) };
+                        let mut sorted = langs.clone();
+                        sorted.sort_by_key(|l| l.1);
+                        egui::ComboBox::from_id_salt("lyrics_lang").width(cw1 - 8.0).height(320.0).selected_text(shown).show_ui(&mut cols[1], |ui| {
+                            ui.selectable_value(&mut self.settings.lyrics_language, "auto".into(), "Detect automatically");
+                            for (code, name) in sorted {
+                                ui.selectable_value(&mut self.settings.lyrics_language, code.to_string(), name);
+                            }
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new("Only affects the lyrics text, not the vocal separation.")
+                            .size(12.0)
+                            .color(theme::STEEL_DIM),
+                    );
+                    ui.checkbox(&mut self.settings.auto_lyrics, "Also transcribe the lyrics after separating")
+                        .on_hover_text("Shows the lyrics under Listen. With \"save automatically\" on, also saves a .txt and a .lrc file.");
 
                     // ---- output ----
                     theme::label(ui, "Save To:");

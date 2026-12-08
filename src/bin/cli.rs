@@ -8,7 +8,8 @@ use anyhow::Result;
 use clap::Parser;
 use vocal_splitter::audio::Format;
 use vocal_splitter::hub::MODELS;
-use vocal_splitter::separate::{collect_audio_files, fmt_time, JobOptions, Mode, Separator};
+use vocal_splitter::lyrics::{self, Transcriber};
+use vocal_splitter::separate::{collect_audio_files, fmt_time, output_dir, song_base_name, JobOptions, Mode, Separator};
 
 #[derive(Parser)]
 #[command(name = "vocal-splitter", version, about = "Separate vocals from songs with the Demucs AI model")]
@@ -40,6 +41,13 @@ struct Args {
     /// Number of CPU threads (default: all)
     #[arg(long)]
     threads: Option<usize>,
+    /// Also write out the lyrics (.txt + .lrc) with this lyrics model: accurate or fast.
+    /// It only affects the text, not the vocal separation.
+    #[arg(long, value_name = "MODEL")]
+    lyrics: Option<String>,
+    /// Language of the lyrics, e.g. en, az, ru, tr (default: detect)
+    #[arg(long)]
+    language: Option<String>,
 }
 
 fn main() {
@@ -83,6 +91,25 @@ fn run() -> Result<()> {
         minus: args.minus,
         out_root: args.output.clone(),
     };
+    let mut transcriber = match &args.lyrics {
+        Some(id) => {
+            if !lyrics::LYRICS_MODELS.iter().any(|m| m.0 == id) {
+                anyhow::bail!("--lyrics must be 'accurate' or 'fast'");
+            }
+            let mut last = Instant::now();
+            let t = Transcriber::load(id, None, &mut |done, total| {
+                if last.elapsed().as_millis() > 250 {
+                    print!("\rDownloading lyrics model: {:.0} / {:.0} MB", done as f64 / 1e6, total as f64 / 1e6);
+                    let _ = std::io::stdout().flush();
+                    last = Instant::now();
+                }
+                true
+            })?;
+            println!();
+            Some(t)
+        }
+        None => None,
+    };
     let mut failures = 0;
     for (i, song) in files.iter().enumerate() {
         println!("\n[{}/{}] {}", i + 1, files.len(), song.display());
@@ -95,12 +122,24 @@ fn run() -> Result<()> {
             let _ = std::io::stdout().flush();
             true
         };
-        match sep.separate(song, &opts, &mut bar, &mut |m| println!("\n  {m}")) {
-            Ok(written) => {
-                for w in written {
-                    println!("  saved: {}", w.display());
-                }
+        let result = sep.separate_stems(song, &opts, &mut bar, &mut |m| println!("\n  {m}")).and_then(|outputs| {
+            let written = sep.save_outputs(song, &outputs, &opts)?;
+            println!("\n  separated in {}", fmt_time(start.elapsed().as_secs_f64()));
+            for w in &written {
+                println!("  saved: {}", w.display());
             }
+            if let Some(t) = transcriber.as_mut() {
+                let vocals = outputs.iter().find(|o| o.0 == "Vocals").map(|o| &o.1);
+                let vocals = vocals.ok_or_else(|| anyhow::anyhow!("no vocals to transcribe"))?;
+                println!("  transcribing the lyrics...");
+                let l = t.transcribe(vocals, sep.bag.samplerate(), args.language.as_deref(), &mut |_| true, &mut |m| println!("    {m}"))?;
+                let (txt, lrc) = lyrics::save(&l, &output_dir(song, opts.out_root.as_deref()), &song_base_name(song))?;
+                println!("  saved: {}\n  saved: {}", txt.display(), lrc.display());
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => {}
             Err(e) => {
                 failures += 1;
                 println!("\n  FAILED: {e:#}");

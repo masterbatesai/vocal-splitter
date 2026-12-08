@@ -5,6 +5,7 @@ pub mod audio;
 pub mod config;
 pub mod htdemucs;
 pub mod logo;
+pub mod lyrics;
 pub mod hub;
 pub mod nn;
 pub mod ops;

@@ -183,7 +183,7 @@ pub fn ensure_model(name: &str, progress: &mut dyn FnMut(u64, u64) -> bool) -> R
     Ok(dir)
 }
 
-fn download(repo: &str, file: &str, dest: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<()> {
+pub(crate) fn download(repo: &str, file: &str, dest: &Path, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<()> {
     let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
     let resp = ureq::get(&url)
         .call()

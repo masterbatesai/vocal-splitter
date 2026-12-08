@@ -51,3 +51,11 @@ SOFTWARE.
 
 assets/RussoOne-Regular.ttf is licensed under the SIL Open Font License 1.1,
 see assets/RussoOne-OFL.txt.
+
+-------------------------------------------------------------------------------
+
+The lyrics engine follows OpenAI's Whisper (https://github.com/openai/whisper),
+and assets/whisper-multilingual-vocab.bin and src/lyrics/consts.rs are derived
+from it. Whisper is under the MIT License, Copyright (c) 2022 OpenAI.
+src/lyrics/model.rs is based on candle-transformers (MIT / Apache-2.0),
+Copyright (c) 2023 Hugging Face.
