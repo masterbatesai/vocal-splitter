@@ -66,3 +66,18 @@ src/lyrics/gigaam.rs is a Rust rewrite of GigaAM Multilingual v2
 (https://huggingface.co/ai-sage/GigaAM-Multilingual-v2,
 https://github.com/salute-developers/GigaAM), MIT License,
 Copyright (c) 2026 Giga (as given in that repository's LICENSE file).
+
+-------------------------------------------------------------------------------
+
+assets/htdemucs-4.onnx.z and assets/htdemucs-6.onnx.z are the HTDemucs network
+graphs (without weights) exported to ONNX from Demucs (MIT License, Copyright (c)
+Meta Platforms, Inc. and affiliates) by tools/make_onnx_templates.py.
+
+The release zip also contains, unchanged, files made by Microsoft, under their own
+licences (copies in the zip's "licenses" folder):
+- onnxruntime.dll (+ onnxruntime_providers_shared.dll): ONNX Runtime with DirectML,
+  MIT License, Copyright (c) Microsoft Corporation.
+- DirectML.dll: Microsoft DirectML, redistributed under the Microsoft DirectML
+  license terms.
+- vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll: the Microsoft Visual C++
+  runtime, redistributed under the Visual Studio redistribution terms.

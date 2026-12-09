@@ -16,16 +16,19 @@ rounding).
 
 ## Download
 
-Get the latest `VocalSplitter.exe` for Windows 10/11 from the
-[Releases page](https://github.com/masterbatesai/vocal-splitter/releases/latest). It's a single
-file: unzip it and run it. Or build it yourself:
+Get the latest zip for Windows 10/11 from the
+[Releases page](https://github.com/masterbatesai/vocal-splitter/releases/latest), unzip it and
+run `VocalSplitter.exe`. Keep the `.dll` files next to it: they are ONNX Runtime and DirectML,
+which let it use the graphics card. Without them it still works, on its slower built-in engine.
+Or build it yourself:
 
 ## Build it (Windows)
 
 1. Install Rust from <https://rustup.rs> (run `rustup-init.exe`). If it offers to install
    the Visual Studio C++ build tools, say yes. They are needed to build programs on Windows.
 2. Double-click **`build.bat`**. The first build takes about 5–10 minutes.
-3. The app is **`dist\VocalSplitter.exe`**. It's one file, so move it anywhere you like.
+3. The app is **`dist\VocalSplitter.exe`**. It runs on its built-in engine; for the faster
+   engines, copy the `.dll` files from a release zip next to it.
 
 The `.exe` runs on any 64-bit Windows 10 or 11 PC, so you can share it as a single file.
 `build.bat fast` builds a slightly faster version tuned to *your* processor. Don't
@@ -114,18 +117,28 @@ Vocal Splitter doesn't install anything. To remove it completely:
 
 1. Open **About** and click **Delete Models...** to delete the downloaded AI models
    (up to about 3 GB with both lyrics models). They're in `%LOCALAPPDATA%\VocalSplitter\models`.
-2. Delete `VocalSplitter.exe` and `vocal-splitter-cli.exe`.
+2. Delete the folder you unzipped (the `.exe` files, the `.dll` files and `licenses`).
 3. Optionally delete its settings in `%APPDATA%\VocalSplitter`.
 
 Songs you saved stay in `Music\Vocal Splitter`.
 
 ### Speed
 
-It runs on the CPU and uses all cores. In testing it was roughly 2× slower than PyTorch on the same
-CPU, mainly because Intel MKL's matrix maths is more tuned than the pure-Rust
-`gemm` crate. It has **no GPU support**, so if you have an NVIDIA card, the
-Python version with CUDA is much faster. For speed, use *Fast*, or *Best* together
-with the "song minus vocals" option.
+**Run On** picks the engine that separates the songs:
+
+| Run On | What it uses |
+|---|---|
+| **Auto** (default) | The graphics card if it works on this PC, otherwise the processor. |
+| **Graphics card** | ONNX Runtime with DirectML. Works with most NVIDIA, AMD and Intel graphics on Windows 10/11. |
+| **Processor** | ONNX Runtime on the processor. About 2× faster than the built-in engine. |
+| **Processor (built-in)** | The app's own Rust engine. Slowest, but needs no `.dll` files. |
+
+All of them give the same result (checked to 80+ dB). To see which is fastest on your PC,
+double-click **`engine-test.bat`** in the zip folder: it times each engine on a short piece of
+music and prints the numbers. The log in the app says which engine ran.
+
+ONNX Runtime uses more memory than the built-in engine, up to about 3.5 GB while separating.
+For more speed, use *Fast*, or *Best* together with the "song minus vocals" option.
 
 ## Command line
 
@@ -140,6 +153,8 @@ vocal-splitter-cli song.mp3 --stems -m htdemucs_6s # 6 stems
 vocal-splitter-cli song.mp3 --lyrics accurate      # also write the lyrics (.txt + .lrc)
 vocal-splitter-cli song.mp3 --lyrics fast --language az
 vocal-splitter-cli song.mp3 --lyrics gigaam --language ru
+vocal-splitter-cli song.mp3 --engine cpu          # auto (default), gpu, cpu or builtin
+vocal-splitter-cli --bench song.mp3                # time each engine on 7.8 s of the song
 vocal-splitter-cli --delete-models                 # delete the downloaded AI models
 vocal-splitter-cli --help
 ```

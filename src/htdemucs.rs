@@ -27,6 +27,14 @@ fn dump(name: &str, t: &Tensor) {
 
 pub struct HTDemucs {
     pub cfg: HtConfig,
+    /// The built-in (Rust) network; None when ONNX Runtime runs it.
+    net: Option<Net>,
+    onnx: Option<crate::onnx::Core>,
+    spectro: Spectro,
+    device: Device,
+}
+
+struct Net {
     encoder: Vec<HEncLayer>,
     decoder: Vec<HDecLayer>,
     tencoder: Vec<HEncLayer>,
@@ -34,8 +42,6 @@ pub struct HTDemucs {
     freq_emb: Option<(Tensor, f64)>, // (embedding * emb_scale, freq_emb weight)
     bottom: Option<[(Tensor, Tensor); 4]>, // up, down, up_t, down_t as (W(O,I), b)
     transformer: Option<CrossTransformer>,
-    spectro: Spectro,
-    device: Device,
 }
 
 fn load_1x1(ws: &Weights, p: &str) -> Result<(Tensor, Tensor)> {
@@ -155,15 +161,26 @@ impl HTDemucs {
         Ok(Self {
             spectro: Spectro::new(cfg.nfft),
             cfg,
-            encoder,
-            decoder,
-            tencoder,
-            tdecoder,
-            freq_emb,
-            bottom,
-            transformer,
+            net: Some(Net { encoder, decoder, tencoder, tdecoder, freq_emb, bottom, transformer }),
+            onnx: None,
             device: device.clone(),
         })
+    }
+
+    /// Run the network with ONNX Runtime (`gpu`: DirectML) instead of the
+    /// built-in engine. `tensors` are the model weights by state-dict name.
+    pub fn load_onnx(cfg: HtConfig, tensors: std::collections::HashMap<String, Tensor>, gpu: bool, device: &Device) -> Result<Self> {
+        let spectro = Spectro::new(cfg.nfft);
+        let train = cfg.training_length();
+        let (_, nbins, frames) = spectro.spec(&vec![0f32; train]);
+        let ch = cfg.audio_channels;
+        let core = crate::onnx::build(cfg.sources.len(), tensors, [1, ch * 2, nbins, frames], [1, ch, train], gpu)?;
+        Ok(Self { spectro, cfg, net: None, onnx: Some(core), device: device.clone() })
+    }
+
+    /// True if ONNX Runtime runs this model.
+    pub fn uses_onnx(&self) -> bool {
+        self.onnx.is_some()
     }
 
     pub fn sources(&self) -> &[String] {
@@ -212,81 +229,21 @@ impl HTDemucs {
             mag.extend(z.iter().map(|v| v.im));
         }
         drop(specs);
-        let (mean, std) = normalize(&mut mag);
-        let x = Tensor::from_vec(mag, (1, ch * 2, nbins, frames), &self.device)?;
-
         let mut tv = Vec::with_capacity(ch * work_len);
         for c in mix.iter() {
             tv.extend_from_slice(c);
         }
-        let (meant, stdt) = normalize(&mut tv);
-        let mut xt = Tensor::from_vec(tv, (1, ch, work_len), &self.device)?;
-        let mut x = x;
-        dump("in_x", &x);
-        dump("in_xt", &xt);
 
-        // ---- encoders ----
-        let mut saved = Vec::new();
-        let mut saved_t = Vec::new();
-        let mut lengths_t = Vec::new();
-        for (idx, enc) in self.encoder.iter().enumerate() {
-            let tenc = &self.tencoder[idx];
-            lengths_t.push(xt.dim(2)?);
-            xt = tenc.forward(&xt)?;
-            saved_t.push(xt.clone());
-            x = enc.forward(&x)?;
-            if idx == 0 {
-                if let Some((emb, w)) = &self.freq_emb {
-                    let fr = x.dim(2)?;
-                    let e = emb.narrow(0, 0, fr)?.t()?.unsqueeze(0)?.unsqueeze(3)?; // (1, C, F, 1)
-                    x = x.broadcast_add(&(e * *w)?)?;
-                }
-            }
-            dump(&format!("enc{idx}"), &x);
-            dump(&format!("tenc{idx}"), &xt);
-            saved.push(x.clone());
-        }
-
-        // ---- transformer ----
-        if let Some(tr) = &self.transformer {
-            let (b, c, f, t) = x.dims4()?;
-            if let Some(bt) = &self.bottom {
-                let y = apply_1x1(&x.reshape((b, c, f * t))?, &bt[0])?;
-                x = y.reshape((b, (), f, t))?;
-                xt = apply_1x1(&xt, &bt[2])?;
-            }
-            dump("pre_tr", &x);
-            dump("pre_tr_t", &xt);
-            let (nx, nxt) = tr.forward(&x, &xt)?;
-            dump("post_tr", &nx);
-            dump("post_tr_t", &nxt);
-            x = nx;
-            xt = nxt;
-            if let Some(bt) = &self.bottom {
-                let c2 = x.dim(1)?;
-                let y = apply_1x1(&x.reshape((b, c2, f * t))?, &bt[1])?;
-                x = y.reshape((b, (), f, t))?;
-                xt = apply_1x1(&xt, &bt[3])?;
-            }
-        }
-
-        // ---- decoders ----
-        for (idx, dec) in self.decoder.iter().enumerate() {
-            let skip = saved.pop().unwrap();
-            x = dec.forward(&x, &skip, 0)?;
-            let tdec = &self.tdecoder[idx];
-            let length_t = lengths_t.pop().unwrap();
-            let skip_t = saved_t.pop().unwrap();
-            xt = tdec.forward(&xt, &skip_t, length_t)?;
-            dump(&format!("dec{idx}"), &x);
-            dump(&format!("tdec{idx}"), &xt);
-        }
+        let onnx_fits = self.onnx.as_ref().is_some_and(|o| o.mag_shape == [1, ch * 2, nbins, frames] && o.mix_shape == [1, ch, work_len]);
+        let (xv, xtv) = if onnx_fits {
+            self.onnx.as_ref().unwrap().run(mag, tv)?
+        } else if let Some(net) = &self.net {
+            self.net_forward(net, mag, tv, nbins, frames, work_len)?
+        } else {
+            bail!("input of {work_len} samples does not fit the ONNX model");
+        };
 
         // ---- back to audio ----
-        let x = x.affine(std, mean)?; // (1, S*C*2, F, T)
-        let xv: Vec<f32> = x.flatten_all()?.to_vec1()?;
-        let xt = xt.affine(stdt, meant)?;
-        let xtv: Vec<f32> = xt.flatten_all()?.to_vec1()?;
         let plane = nbins * frames;
 
         let mut out = vec![vec![Vec::new(); ch]; s_count];
@@ -307,6 +264,82 @@ impl HTDemucs {
             }
         }
         Ok(out)
+    }
+
+    /// The built-in network: raw spectrogram + mix in, de-normalised outputs out.
+    fn net_forward(&self, net: &Net, mut mag: Vec<f32>, mut tv: Vec<f32>, nbins: usize, frames: usize, work_len: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        let ch = self.cfg.audio_channels;
+        let (mean, std) = normalize(&mut mag);
+        let x = Tensor::from_vec(mag, (1, ch * 2, nbins, frames), &self.device)?;
+
+        let (meant, stdt) = normalize(&mut tv);
+        let mut xt = Tensor::from_vec(tv, (1, ch, work_len), &self.device)?;
+        let mut x = x;
+        dump("in_x", &x);
+        dump("in_xt", &xt);
+
+        // ---- encoders ----
+        let mut saved = Vec::new();
+        let mut saved_t = Vec::new();
+        let mut lengths_t = Vec::new();
+        for (idx, enc) in net.encoder.iter().enumerate() {
+            let tenc = &net.tencoder[idx];
+            lengths_t.push(xt.dim(2)?);
+            xt = tenc.forward(&xt)?;
+            saved_t.push(xt.clone());
+            x = enc.forward(&x)?;
+            if idx == 0 {
+                if let Some((emb, w)) = &net.freq_emb {
+                    let fr = x.dim(2)?;
+                    let e = emb.narrow(0, 0, fr)?.t()?.unsqueeze(0)?.unsqueeze(3)?; // (1, C, F, 1)
+                    x = x.broadcast_add(&(e * *w)?)?;
+                }
+            }
+            dump(&format!("enc{idx}"), &x);
+            dump(&format!("tenc{idx}"), &xt);
+            saved.push(x.clone());
+        }
+
+        // ---- transformer ----
+        if let Some(tr) = &net.transformer {
+            let (b, c, f, t) = x.dims4()?;
+            if let Some(bt) = &net.bottom {
+                let y = apply_1x1(&x.reshape((b, c, f * t))?, &bt[0])?;
+                x = y.reshape((b, (), f, t))?;
+                xt = apply_1x1(&xt, &bt[2])?;
+            }
+            dump("pre_tr", &x);
+            dump("pre_tr_t", &xt);
+            let (nx, nxt) = tr.forward(&x, &xt)?;
+            dump("post_tr", &nx);
+            dump("post_tr_t", &nxt);
+            x = nx;
+            xt = nxt;
+            if let Some(bt) = &net.bottom {
+                let c2 = x.dim(1)?;
+                let y = apply_1x1(&x.reshape((b, c2, f * t))?, &bt[1])?;
+                x = y.reshape((b, (), f, t))?;
+                xt = apply_1x1(&xt, &bt[3])?;
+            }
+        }
+
+        // ---- decoders ----
+        for (idx, dec) in net.decoder.iter().enumerate() {
+            let skip = saved.pop().unwrap();
+            x = dec.forward(&x, &skip, 0)?;
+            let tdec = &net.tdecoder[idx];
+            let length_t = lengths_t.pop().unwrap();
+            let skip_t = saved_t.pop().unwrap();
+            xt = tdec.forward(&xt, &skip_t, length_t)?;
+            dump(&format!("dec{idx}"), &x);
+            dump(&format!("tdec{idx}"), &xt);
+        }
+
+        let x = x.affine(std, mean)?; // (1, S*C*2, F, T)
+        let xv: Vec<f32> = x.flatten_all()?.to_vec1()?;
+        let xt = xt.affine(stdt, meant)?;
+        let xtv: Vec<f32> = xt.flatten_all()?.to_vec1()?;
+        Ok((xv, xtv))
     }
 }
 

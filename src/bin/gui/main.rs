@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use vocal_splitter::apply::Cancelled;
 use vocal_splitter::audio::{self, Format, AUDIO_EXTENSIONS};
 use vocal_splitter::hub::{cache_root, MODELS};
+use vocal_splitter::onnx::Backend;
 use vocal_splitter::lyrics::{self, Lyrics, Transcriber, LYRICS_MODELS};
 use vocal_splitter::player::{Player, Track};
 use vocal_splitter::separate::{
@@ -57,6 +58,8 @@ struct Settings {
     lyrics_language: String,
     /// transcribe every song right after separating it
     auto_lyrics: bool,
+    /// separation engine: auto, gpu, cpu or builtin
+    engine: String,
 }
 
 impl Default for Settings {
@@ -73,6 +76,7 @@ impl Default for Settings {
             lyrics_model: LYRICS_MODELS[0].0.into(),
             lyrics_language: "auto".into(),
             auto_lyrics: false,
+            engine: "auto".into(),
         }
     }
 }
@@ -246,7 +250,7 @@ impl App {
             progress: 0.0,
             progress_text: String::new(),
             log: vec![format!(
-                "{APP_NAME} {} - running on the CPU with {} threads.",
+                "{APP_NAME} {} - {} processor threads.",
                 env!("CARGO_PKG_VERSION"),
                 rayon::current_num_threads()
             )],
@@ -327,6 +331,7 @@ impl App {
         save_settings(&self.settings);
         let files = self.files.clone();
         let model = self.settings.model.clone();
+        let backend = Backend::from_id(&self.settings.engine).unwrap_or(Backend::Auto);
         let opts = self.job_options();
         let save_files = self.settings.save_files;
         let auto_lyrics = self.settings.auto_lyrics;
@@ -348,18 +353,23 @@ impl App {
             let total = files.len();
             let res = std::panic::catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
                 let mut guard = engine.lock().unwrap();
-                if guard.as_ref().map(|s| s.name != model).unwrap_or(true) {
+                if guard.as_ref().map(|s| s.name != model || s.requested != backend).unwrap_or(true) {
                     *guard = None;
                     send(Ev::Log(format!("Loading model '{model}' (downloaded once, the first time)...")));
                     let mut last_pct = u64::MAX;
-                    let sep = Separator::load(&model, None, &mut |d, t| {
+                    let mut notes = Vec::new();
+                    let sep = Separator::load_with(&model, None, backend, &mut |d, t| {
                         let pct = if t > 0 { d * 1000 / t } else { 0 };
                         if pct != last_pct {
                             last_pct = pct;
                             send(Ev::Download(d, t));
                         }
                         !cancel.load(Ordering::SeqCst)
-                    })?;
+                    }, &mut |n| notes.push(n))?;
+                    for n in notes {
+                        send(Ev::Log(format!("Note: {n}")));
+                    }
+                    send(Ev::Log(format!("Running on the {}.", sep.engine.used_label())));
                     *guard = Some(sep);
                 }
                 let sep = guard.as_ref().unwrap();
@@ -734,14 +744,31 @@ impl App {
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_enabled_ui(!self.busy, |ui| {
-            // ---- quality / mode ----
-            theme::label(ui, "Separation Quality:");
-            let w = ui.available_width();
-            egui::ComboBox::from_id_salt("model").width(w).selected_text(self.model_label()).show_ui(ui, |ui| {
-                for (name, label, size) in MODELS {
-                    ui.selectable_value(&mut self.settings.model, name.to_string(), *label)
-                        .on_hover_text(format!("Model '{name}', about {size} MB download"));
-                }
+            // ---- quality / engine / mode ----
+            ui.columns(2, |cols| {
+                let cw0 = cols[0].available_width();
+                theme::label(&mut cols[0], "Separation Quality:");
+                let current = self.model_label();
+                egui::ComboBox::from_id_salt("model").width(cw0 - 8.0).selected_text(current).show_ui(&mut cols[0], |ui| {
+                    for (name, label, size) in MODELS {
+                        ui.selectable_value(&mut self.settings.model, name.to_string(), *label)
+                            .on_hover_text(format!("Model '{name}', about {size} MB download"));
+                    }
+                });
+                let cw1 = cols[1].available_width();
+                theme::label(&mut cols[1], "Run On:");
+                let current = Backend::from_id(&self.settings.engine).unwrap_or(Backend::Auto);
+                egui::ComboBox::from_id_salt("engine").width(cw1 - 8.0).selected_text(current.label()).show_ui(&mut cols[1], |ui| {
+                    for b in Backend::ALL {
+                        let tip = match b {
+                            Backend::Auto => "Graphics card if it works on this PC, otherwise the processor.",
+                            Backend::Gpu => "Uses the graphics card (DirectML). Usually the fastest.",
+                            Backend::Cpu => "Uses the processor with ONNX Runtime. About 2x faster than the built-in engine.",
+                            Backend::Builtin => "The app's own engine. Slowest, but needs nothing extra.",
+                        };
+                        ui.selectable_value(&mut self.settings.engine, b.id().to_string(), b.label()).on_hover_text(tip);
+                    }
+                });
             });
             ui.columns(2, |cols| {
                 let cw0 = cols[0].available_width();
@@ -1000,9 +1027,15 @@ impl App {
                 ui.label("Demucs model & weights: Alexandre Défossez / Meta AI (MIT licence)");
                 ui.label("Lyrics: Whisper by OpenAI, GigaAM by Sber / SaluteDevices (both MIT licence)");
                 ui.label("Logo font: Russo One by Jovanny Lemonad (SIL Open Font License)");
-                ui.label("Built with candle, egui, symphonia, rubato, cpal and LAME.");
+                ui.label("Built with candle, ONNX Runtime + DirectML (Microsoft), egui, symphonia, rubato, cpal and LAME.");
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new(format!("Running on the CPU with {} threads.", rayon::current_num_threads())).color(theme::STEEL_DIM));
+                let engine = match self.engine.try_lock().ok().and_then(|g| g.as_ref().map(|s| s.engine)) {
+                    Some(b) => format!("Separation runs on the {}.", b.used_label()),
+                    None if vocal_splitter::onnx::available() => "ONNX Runtime found: separation can use the graphics card.".to_string(),
+                    None => "ONNX Runtime not found: separation uses the built-in engine.".to_string(),
+                };
+                ui.label(egui::RichText::new(engine).color(theme::STEEL_DIM));
+                ui.label(egui::RichText::new(format!("Processor: {} threads.", rayon::current_num_threads())).color(theme::STEEL_DIM));
 
                 // ---- downloaded models
                 ui.add_space(8.0);

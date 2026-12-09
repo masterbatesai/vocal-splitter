@@ -7,7 +7,9 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::Parser;
 use vocal_splitter::audio::Format;
-use vocal_splitter::hub::MODELS;
+use vocal_splitter::apply::Planar;
+use vocal_splitter::hub::{self, MODELS};
+use vocal_splitter::onnx::Backend;
 use vocal_splitter::lyrics::{self, Transcriber};
 use vocal_splitter::separate::{collect_audio_files, fmt_time, output_dir, song_base_name, JobOptions, Mode, Separator};
 
@@ -15,7 +17,7 @@ use vocal_splitter::separate::{collect_audio_files, fmt_time, output_dir, song_b
 #[command(name = "vocal-splitter-cli", version, about = "Separate vocals from songs with the Demucs AI model")]
 struct Args {
     /// Songs or folders of songs
-    #[arg(required_unless_present = "delete_models")]
+    #[arg(required_unless_present_any = ["delete_models", "bench"])]
     files: Vec<PathBuf>,
     /// htdemucs_ft (best, default), htdemucs (fast) or htdemucs_6s (6 stems)
     #[arg(short, long, default_value = "htdemucs_ft")]
@@ -48,6 +50,14 @@ struct Args {
     /// Language of the lyrics, e.g. en, az, ru, tr (default: detect)
     #[arg(long)]
     language: Option<String>,
+    /// Separation engine: auto (graphics card if it works, else processor), gpu, cpu
+    /// (ONNX Runtime) or builtin (the app's own engine, slower)
+    #[arg(long, default_value = "auto")]
+    engine: String,
+    /// Time each separation engine on one 7.8 s piece of the first song (or a test
+    /// signal) and exit
+    #[arg(long)]
+    bench: bool,
     /// Delete the downloaded AI models (for example before removing the app), then exit
     #[arg(long)]
     delete_models: bool,
@@ -75,6 +85,10 @@ fn run() -> Result<()> {
     if let Some(n) = args.threads {
         rayon::ThreadPoolBuilder::new().num_threads(n).build_global().ok();
     }
+    let engine = Backend::from_id(&args.engine).context("--engine must be auto, gpu, cpu or builtin")?;
+    if args.bench {
+        return bench(&args);
+    }
     let files = collect_audio_files(&args.files);
     if files.is_empty() {
         anyhow::bail!("no audio files found");
@@ -87,15 +101,15 @@ fn run() -> Result<()> {
              rayon::current_num_threads());
 
     let mut last = Instant::now();
-    let sep = Separator::load(&args.model, args.model_dir.as_deref(), &mut |done, total| {
+    let sep = Separator::load_with(&args.model, args.model_dir.as_deref(), engine, &mut |done, total| {
         if last.elapsed().as_millis() > 250 {
             print!("\rDownloading model: {:.0} / {:.0} MB", done as f64 / 1e6, total as f64 / 1e6);
             let _ = std::io::stdout().flush();
             last = Instant::now();
         }
         true
-    })?;
-    println!();
+    }, &mut |n| println!("note: {n}"))?;
+    println!("Engine: {}", sep.engine.used_label());
 
     let opts = JobOptions {
         mode: if args.stems { Mode::Stems } else { Mode::Vocals },
@@ -162,5 +176,101 @@ fn run() -> Result<()> {
     if failures > 0 {
         anyhow::bail!("{failures} song(s) failed");
     }
+    Ok(())
+}
+
+/// `--bench`: time one forward pass of the "Fast" model with each engine.
+fn bench(args: &Args) -> Result<()> {
+    let name = if args.model == "htdemucs_ft" { "htdemucs" } else { args.model.as_str() };
+    println!("Vocal Splitter {} engine test | model {name} | {} CPU threads", env!("CARGO_PKG_VERSION"),
+             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
+    let dir = match &args.model_dir {
+        Some(d) => d.clone(),
+        None => {
+            let mut last = Instant::now();
+            let d = hub::ensure_model(name, &mut |done, total| {
+                if last.elapsed().as_millis() > 250 {
+                    print!("\rDownloading model: {:.0} / {:.0} MB", done as f64 / 1e6, total as f64 / 1e6);
+                    let _ = std::io::stdout().flush();
+                    last = Instant::now();
+                }
+                true
+            })?;
+            println!();
+            d
+        }
+    };
+    let probe = hub::load_bag_from_dir(&dir, name, &candle_core::Device::Cpu)?;
+    let sr = probe.samplerate();
+    let seg = probe.models[0].training_length();
+    drop(probe);
+    let files = collect_audio_files(&args.files);
+    let mix: Planar = match files.first() {
+        Some(f) => {
+            println!("Test audio: {} (from 30 s in)", f.display());
+            let a = vocal_splitter::audio::load(f, sr, 2).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let start = (30 * sr).min(a[0].len().saturating_sub(seg));
+            a.iter().map(|c| { let mut v = c[start.min(c.len())..].to_vec(); v.resize(seg, 0.0); v.truncate(seg); v }).collect()
+        }
+        None => {
+            println!("Test audio: a synthetic test signal");
+            (0..2).map(|c| (0..seg).map(|i| {
+                let t = i as f32 / sr as f32;
+                0.3 * (2.0 * std::f32::consts::PI * (220.0 + 110.0 * c as f32) * t).sin() * (1.0 + (3.0 * t).sin()) * 0.5
+                    + 0.05 * (((i * 7919 + c * 104729) % 1000) as f32 / 500.0 - 1.0)
+            }).collect()).collect()
+        }
+    };
+    let mut reference: Option<Vec<Vec<Vec<f32>>>> = None;
+    let mut base_time = None;
+    for b in [Backend::Builtin, Backend::Cpu, Backend::Gpu] {
+        print!("\n{:<32}", b.used_label());
+        let _ = std::io::stdout().flush();
+        let t = Instant::now();
+        let bag = match hub::load_bag_with(&dir, name, &candle_core::Device::Cpu, b, &mut |_| {}) {
+            Ok((bag, _)) => bag,
+            Err(e) => {
+                println!("not available: {e:#}");
+                continue;
+            }
+        };
+        let load = t.elapsed().as_secs_f64();
+        let m = &bag.models[0];
+        let mut times = Vec::new();
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let t = Instant::now();
+            out = match m.forward(&mix) {
+                Ok(o) => o,
+                Err(e) => {
+                    print!("failed: {e:#}");
+                    break;
+                }
+            };
+            times.push(t.elapsed().as_secs_f64());
+        }
+        if times.len() < 3 {
+            println!();
+            continue;
+        }
+        let best = times[1].min(times[2]);
+        print!("load {load:5.1} s | first run {:5.2} s | then {best:5.2} s per piece", times[0]);
+        match base_time {
+            None => base_time = Some(best),
+            Some(b0) => print!(" | {:.1}x the built-in speed", b0 / best),
+        }
+        if let Some(r) = &reference {
+            let (mut sig, mut err) = (0f64, 0f64);
+            for (a, b) in r.iter().flatten().flatten().zip(out.iter().flatten().flatten()) {
+                sig += (*a as f64).powi(2);
+                err += (*a as f64 - *b as f64).powi(2);
+            }
+            print!(" | same result: {:.0} dB", 10.0 * (sig / err.max(1e-30)).log10());
+        } else {
+            reference = Some(out);
+        }
+        println!();
+    }
+    println!("\n(Higher dB = closer to the built-in result; above 40 dB is the same to the ear.)");
     Ok(())
 }

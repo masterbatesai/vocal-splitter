@@ -15,6 +15,7 @@ use crate::apply::Bag;
 use crate::config::HtConfig;
 use crate::htdemucs::HTDemucs;
 use crate::nn::Weights;
+use crate::onnx::Backend;
 
 pub const HF_NAMESPACE: &str = "adefossez";
 
@@ -76,8 +77,15 @@ fn read_bag_yaml(path: &Path) -> Result<BagSpec> {
     Ok(BagSpec { models, weights })
 }
 
-/// Load one sub-model from a safetensors file.
+/// Load one sub-model from a safetensors file (built-in engine).
 pub fn load_safetensors_model(path: &Path, device: &Device) -> Result<HTDemucs> {
+    load_safetensors_model_with(path, device, Backend::Builtin, &mut |_| {}).map(|(m, _)| m)
+}
+
+/// Load one sub-model with the requested engine. `Auto` tries the graphics
+/// card, then ONNX Runtime on the processor, then the built-in engine, and
+/// reports why it skipped one through `note`. Returns the engine used.
+pub fn load_safetensors_model_with(path: &Path, device: &Device, backend: Backend, note: &mut dyn FnMut(String)) -> Result<(HTDemucs, Backend)> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let (_, meta) = safetensors::SafeTensors::read_metadata(&bytes)
         .map_err(|e| anyhow!("{}: bad safetensors header: {e}", path.display()))?;
@@ -94,8 +102,22 @@ pub fn load_safetensors_model(path: &Path, device: &Device) -> Result<HTDemucs> 
     if let Some(structure) = md.get("structure") {
         tensors = remap_structure(tensors, structure)?;
     }
+    let tries: &[Backend] = match backend {
+        Backend::Auto => &[Backend::Gpu, Backend::Cpu],
+        Backend::Gpu => &[Backend::Gpu],
+        Backend::Cpu => &[Backend::Cpu],
+        Backend::Builtin => &[],
+    };
+    for &b in tries {
+        match HTDemucs::load_onnx(cfg.clone(), tensors.clone(), b == Backend::Gpu, device) {
+            Ok(m) => return Ok((m, b)),
+            Err(e) if backend == Backend::Auto => note(format!("{} not used: {e:#}", b.used_label())),
+            Err(e) => return Err(e.context(format!("could not start the {}", b.used_label()))),
+        }
+    }
     let ws = Weights::new(tensors, device)?;
-    HTDemucs::load(cfg, &ws, device).with_context(|| format!("building model from {}", path.display()))
+    let m = HTDemucs::load(cfg, &ws, device).with_context(|| format!("building model from {}", path.display()))?;
+    Ok((m, Backend::Builtin))
 }
 
 /// Plain state dicts may be stored with a json "structure" describing a dict of tensors.
@@ -122,15 +144,24 @@ fn remap_structure(tensors: HashMap<String, Tensor>, structure: &str) -> Result<
 /// Load a bag of models from a local directory containing `<name>.yaml`
 /// (or a single `.safetensors` file path).
 pub fn load_bag_from_dir(dir: &Path, name: &str, device: &Device) -> Result<Bag> {
+    load_bag_with(dir, name, device, Backend::Builtin, &mut |_| {}).map(|(b, _)| b)
+}
+
+/// Like [`load_bag_from_dir`] with a choice of engine; returns the engine used.
+pub fn load_bag_with(dir: &Path, name: &str, device: &Device, backend: Backend, note: &mut dyn FnMut(String)) -> Result<(Bag, Backend)> {
     if dir.extension().and_then(|e| e.to_str()) == Some("safetensors") {
-        let m = load_safetensors_model(dir, device)?;
+        let (m, used) = load_safetensors_model_with(dir, device, backend, note)?;
         let n = m.sources().len();
-        return Ok(Bag { models: vec![m], weights: vec![vec![1.0; n]] });
+        return Ok((Bag { models: vec![m], weights: vec![vec![1.0; n]] }, used));
     }
     let spec = read_bag_yaml(&dir.join(format!("{name}.yaml")))?;
     let mut models = Vec::new();
+    let mut backend = backend;
     for sig in &spec.models {
-        models.push(load_safetensors_model(&dir.join(format!("{sig}.safetensors")), device)?);
+        // The first model decides the engine for the rest.
+        let (m, used) = load_safetensors_model_with(&dir.join(format!("{sig}.safetensors")), device, backend, note)?;
+        backend = used;
+        models.push(m);
     }
     let n = models[0].sources().len();
     for m in &models {
@@ -142,7 +173,7 @@ pub fn load_bag_from_dir(dir: &Path, name: &str, device: &Device) -> Result<Bag>
     if weights.len() != models.len() || weights.iter().any(|w| w.len() != n) {
         bail!("bad weights in {name}.yaml");
     }
-    Ok(Bag { models, weights })
+    Ok((Bag { models, weights }, backend))
 }
 
 /// Make sure the model files are in the cache, downloading what is missing.

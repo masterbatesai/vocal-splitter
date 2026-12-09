@@ -8,6 +8,7 @@ pub mod logo;
 pub mod lyrics;
 pub mod hub;
 pub mod nn;
+pub mod onnx;
 pub mod ops;
 pub mod player;
 pub mod separate;

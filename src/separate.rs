@@ -6,7 +6,10 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use candle_core::Device;
 
-use crate::apply::{apply_bag, ApplyOptions, Bag, Planar};
+use std::sync::OnceLock;
+
+use crate::apply::{apply_bag, ApplyOptions, Bag, Cancelled, Planar};
+use crate::onnx::Backend;
 use crate::audio::{self, Format};
 use crate::hub;
 
@@ -42,18 +45,37 @@ impl Default for JobOptions {
 pub struct Separator {
     pub name: String,
     pub bag: Bag,
+    /// The engine running the model.
+    pub engine: Backend,
+    /// The engine that was asked for (Auto may pick another).
+    pub requested: Backend,
+    dir: PathBuf,
+    /// Built-in engine copy, loaded if the ONNX Runtime engine fails mid-way.
+    fallback: OnceLock<Bag>,
 }
 
 impl Separator {
     /// Load a model by name from the cache (downloading if needed), or from `model_dir`.
     pub fn load(name: &str, model_dir: Option<&Path>, download_progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<Self> {
+        Self::load_with(name, model_dir, Backend::Auto, download_progress, &mut |_| {})
+    }
+
+    /// Like [`Separator::load`] with a choice of engine. `note` hears why a
+    /// faster engine was skipped.
+    pub fn load_with(
+        name: &str,
+        model_dir: Option<&Path>,
+        backend: Backend,
+        download_progress: &mut dyn FnMut(u64, u64) -> bool,
+        note: &mut dyn FnMut(String),
+    ) -> Result<Self> {
         let dir = match model_dir {
             Some(d) => d.to_path_buf(),
             None => hub::ensure_model(name, download_progress)?,
         };
-        let bag = hub::load_bag_from_dir(&dir, name, &Device::Cpu)
+        let (bag, engine) = hub::load_bag_with(&dir, name, &Device::Cpu, backend, note)
             .with_context(|| format!("loading model '{name}'"))?;
-        Ok(Self { name: name.to_string(), bag })
+        Ok(Self { name: name.to_string(), bag, engine, requested: backend, dir, fallback: OnceLock::new() })
     }
 
     pub fn sources(&self) -> &[String] {
@@ -129,8 +151,23 @@ impl Separator {
         } else {
             None
         };
-        let aopts = ApplyOptions { shifts: opts.shifts, needed, ..Default::default() };
-        let mut stems = apply_bag(&self.bag, &norm, &aopts, progress)?;
+        // VS_FIXED_SHIFT: same time shift every run (for comparing engines).
+        let fixed_shift = std::env::var("VS_FIXED_SHIFT").ok().and_then(|v| v.parse().ok());
+        let aopts = ApplyOptions { shifts: opts.shifts, needed, fixed_shift, ..Default::default() };
+        let mut stems = match apply_bag(&self.bag, &norm, &aopts, progress) {
+            Err(e) if self.engine != Backend::Builtin && e.downcast_ref::<Cancelled>().is_none() => {
+                if self.fallback.get().is_none() {
+                    // Graphics card failed: try ONNX Runtime on the processor, then the built-in engine.
+                    let next = if self.engine == Backend::Gpu { Backend::Cpu } else { Backend::Builtin };
+                    let (bag, used) = hub::load_bag_with(&self.dir, &self.name, &Device::Cpu, next, &mut |_| {})
+                        .or_else(|_| hub::load_bag_with(&self.dir, &self.name, &Device::Cpu, Backend::Builtin, &mut |_| {}))?;
+                    log(&format!("The {} failed ({e:#}); trying again on the {}...", self.engine.used_label(), used.used_label()));
+                    let _ = self.fallback.set(bag);
+                }
+                apply_bag(self.fallback.get().unwrap(), &norm, &aopts, progress)?
+            }
+            r => r?,
+        };
         drop(norm);
         for st in stems.iter_mut() {
             for c in st.iter_mut() {

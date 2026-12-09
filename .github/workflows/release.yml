@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+env:
+  ORT_VERSION: 1.24.4
+  DML_VERSION: 1.15.4
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -30,12 +34,40 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo test --release --lib
 
+      - name: Get ONNX Runtime (DirectML build) and DirectML
+        shell: pwsh
+        run: |
+          # The app loads these at run time; without them it falls back to its built-in engine.
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory dist, pkg | Out-Null
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/${{ env.ORT_VERSION }}/microsoft.ml.onnxruntime.directml.${{ env.ORT_VERSION }}.nupkg" -OutFile pkg/ort.zip
+          Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/${{ env.DML_VERSION }}/microsoft.ai.directml.${{ env.DML_VERSION }}.nupkg" -OutFile pkg/dml.zip
+          Expand-Archive pkg/ort.zip pkg/ort
+          Expand-Archive pkg/dml.zip pkg/dml
+          Copy-Item pkg/ort/runtimes/win-x64/native/*.dll dist/
+          Copy-Item pkg/dml/bin/x64-win/DirectML.dll dist/
+          # ONNX Runtime needs the Visual C++ runtime; ship it next to the exe for PCs without it.
+          foreach ($d in "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll") { Copy-Item "$env:WINDIR/System32/$d" dist/ }
+          New-Item -ItemType Directory dist/licenses | Out-Null
+          Copy-Item pkg/ort/LICENSE dist/licenses/ONNXRuntime-LICENSE.txt
+          if (Test-Path pkg/ort/ThirdPartyNotices.txt) { Copy-Item pkg/ort/ThirdPartyNotices.txt dist/licenses/ONNXRuntime-ThirdPartyNotices.txt }
+          Copy-Item pkg/dml/LICENSE.txt dist/licenses/DirectML-LICENSE.txt
+          if (Test-Path pkg/dml/ThirdPartyNotices.txt) { Copy-Item pkg/dml/ThirdPartyNotices.txt dist/licenses/DirectML-ThirdPartyNotices.txt }
+          Get-ChildItem dist -Recurse | Format-Table Name, Length
+
+      - name: Check the ONNX Runtime engine works
+        shell: pwsh
+        run: |
+          Copy-Item target/release/vocal-splitter-cli.exe dist/
+          $out = & dist/vocal-splitter-cli.exe --bench 2>&1 | Out-String
+          Write-Output $out
+          if ($out -notmatch "processor \(ONNX Runtime\)\s+load") { throw "ONNX Runtime engine did not run" }
+
       - name: Package
         shell: pwsh
         run: |
           $name = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/VocalSplitter.exe, target/release/vocal-splitter-cli.exe, README.md, LICENSE dist/
+          Copy-Item target/release/VocalSplitter.exe, target/release/vocal-splitter-cli.exe, engine-test.bat, README.md, LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath "VocalSplitter-$name-windows-x64.zip"
 
       - name: Upload build
@@ -51,6 +83,7 @@ jobs:
         shell: pwsh
         run: >
           gh release create "${{ github.ref_name }}"
+          $(if ("${{ github.ref_name }}" -like "*-*") { "--prerelease" })
           "VocalSplitter-${{ github.ref_name }}-windows-x64.zip"
           --title "Vocal Splitter ${{ github.ref_name }}"
           --notes-file .github/release-notes.md
