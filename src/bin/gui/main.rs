@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use vocal_splitter::apply::Cancelled;
 use vocal_splitter::audio::{self, Format, AUDIO_EXTENSIONS};
 use vocal_splitter::hub::{cache_root, MODELS};
-use vocal_splitter::lyrics::{self, Lyrics, Transcriber, LANGUAGES, LYRICS_MODELS};
+use vocal_splitter::lyrics::{self, Lyrics, Transcriber, LYRICS_MODELS};
 use vocal_splitter::player::{Player, Track};
 use vocal_splitter::separate::{
     collect_audio_files, fmt_time, output_dir, song_base_name, JobOptions, Mode, Separator, APP_NAME,
@@ -780,11 +780,8 @@ impl App {
                 });
                 let cw1 = cols[1].available_width();
                 theme::label(&mut cols[1], "Lyrics Language:");
-                let langs: Vec<(&str, &str)> = LANGUAGES
-                    .iter()
-                    .filter(|l| !(self.settings.lyrics_model == "fast" && l.0 == "yue"))
-                    .cloned()
-                    .collect();
+                // only the languages the chosen lyrics model knows
+                let langs: Vec<(&str, &str)> = Transcriber::languages(&self.settings.lyrics_model);
                 if self.settings.lyrics_language != "auto" && !langs.iter().any(|l| l.0 == self.settings.lyrics_language) {
                     self.settings.lyrics_language = "auto".into();
                 }
@@ -997,11 +994,11 @@ impl App {
                 ui.set_width(380.0);
                 ui.label(egui::RichText::new(format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION"))).size(18.0).strong());
                 ui.add_space(4.0);
-                ui.label("Separates vocals from songs with the Demucs (HTDemucs) AI model, rewritten in pure Rust, and writes out the lyrics with Whisper.");
+                ui.label("Separates vocals from songs with the Demucs (HTDemucs) AI model, rewritten in pure Rust, and writes out the lyrics with Whisper or GigaAM.");
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("Credits").color(theme::ACCENT));
                 ui.label("Demucs model & weights: Alexandre Défossez / Meta AI (MIT licence)");
-                ui.label("Lyrics: Whisper model & tokenizer by OpenAI (MIT licence)");
+                ui.label("Lyrics: Whisper by OpenAI, GigaAM by Sber / SaluteDevices (both MIT licence)");
                 ui.label("Logo font: Russo One by Jovanny Lemonad (SIL Open Font License)");
                 ui.label("Built with candle, egui, symphonia, rubato, cpal and LAME.");
                 ui.add_space(6.0);

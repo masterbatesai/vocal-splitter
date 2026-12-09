@@ -41,7 +41,7 @@ struct Args {
     /// Number of CPU threads (default: all)
     #[arg(long)]
     threads: Option<usize>,
-    /// Also write out the lyrics (.txt + .lrc) with this lyrics model: accurate or fast.
+    /// Also write out the lyrics (.txt + .lrc) with this lyrics model: accurate, fast or gigaam.
     /// It only affects the text, not the vocal separation.
     #[arg(long, value_name = "MODEL")]
     lyrics: Option<String>,
@@ -107,7 +107,7 @@ fn run() -> Result<()> {
     let mut transcriber = match &args.lyrics {
         Some(id) => {
             if !lyrics::LYRICS_MODELS.iter().any(|m| m.0 == id) {
-                anyhow::bail!("--lyrics must be 'accurate' or 'fast'");
+                anyhow::bail!("--lyrics must be 'accurate', 'fast' or 'gigaam'");
             }
             let mut last = Instant::now();
             let t = Transcriber::load(id, None, &mut |done, total| {

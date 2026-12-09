@@ -1,4 +1,5 @@
 //! Transcribe a file: whisper_run <model dir> <audio> [lang|auto] [--plain]
+//! (a GigaAM model dir is recognised by its e2e_tokenizer.model)
 //! --plain: greedy only, no silence skipping or clean-up (to compare with openai-whisper)
 use vocal_splitter::lyrics::{self, Settings, Transcriber};
 
@@ -7,7 +8,9 @@ fn main() -> anyhow::Result<()> {
     let plain = a.iter().any(|x| x == "--plain");
     let lang = a.get(3).filter(|l| *l != "auto" && !l.starts_with("--")).map(|s| s.as_str());
     let t0 = std::time::Instant::now();
-    let mut t = Transcriber::load("fast", Some(std::path::Path::new(&a[1])), &mut |_, _| true)?;
+    let dir = std::path::Path::new(&a[1]);
+    let id = if dir.join("e2e_tokenizer.model").exists() { "gigaam" } else { "accurate" };
+    let mut t = Transcriber::load(id, Some(dir), &mut |_, _| true)?;
     eprintln!("loaded in {:.1}s", t0.elapsed().as_secs_f64());
     // --plain reads 16 kHz mono as is (like openai-whisper); otherwise like the app
     let (sr, ch) = if plain { (16000, 1) } else { (44100, 2) };

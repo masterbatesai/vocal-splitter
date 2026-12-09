@@ -1,6 +1,6 @@
 [package]
 name = "vocal-splitter"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "Separate vocals from songs with the Demucs AI model, in pure Rust"
 license = "MIT"

@@ -81,14 +81,18 @@ vocals are separated, which is set by **Separation Quality**:
 |---|---|
 | **Accurate text (slower)** | Whisper large-v3-turbo: the fewest misheard words. 1.6 GB download (once), about 4 GB of memory. |
 | **Fast text (quicker)** | Whisper small: several times faster, but mishears more. 1 GB download (once), about 1.5 GB of memory. |
+| **GigaAM** | GigaAM Multilingual v2 by Sber: 21 languages (Russian, English, Azerbaijani, Kazakh, Kyrgyz, Uzbek, Turkmen, Tatar, Bashkir, Tajik, Belarusian, Georgian, Armenian, German, French, Spanish, Italian, Dutch, Polish, Portuguese, Romanian). In our tests it made clearly fewer mistakes than Whisper in Russian and Azerbaijani songs, and was 2–4× faster than Accurate. 1.6 GB download (once), about 3.5 GB of memory. |
 
 **Lyrics Language** is detected automatically; choose it yourself if the detection is wrong.
 Sung lyrics are harder than speech, so expect some misheard words, especially with fast rap,
 heavy effects or many backing vocals. The separated vocals tell the app where someone is
 singing: silent parts are skipped, which stops the model from making up text during
 instrumental breaks, and singing that still has no lyrics after the first pass is checked again. Lines it's known to invent, like
-subtitle credits ("Субтитры сделал DimaTorzok") or "Thanks for watching!", are removed too. English, Russian and Turkish
-work well; Azerbaijani works, but with more mistakes.
+subtitle credits ("Субтитры сделал DimaTorzok") or "Thanks for watching!", are removed too.
+With Whisper, English, Russian and Turkish work well and Azerbaijani has more mistakes; for
+Russian and Azerbaijani, GigaAM is the better choice. GigaAM's automatic language choice is
+made once per song: it tries the likely languages on the part with the most singing and keeps
+the one it's most sure about.
 
 | Setting | What it does |
 |---|---|
@@ -135,6 +139,7 @@ vocal-splitter-cli song.mp3 -m htdemucs --minus    # quickest
 vocal-splitter-cli song.mp3 --stems -m htdemucs_6s # 6 stems
 vocal-splitter-cli song.mp3 --lyrics accurate      # also write the lyrics (.txt + .lrc)
 vocal-splitter-cli song.mp3 --lyrics fast --language az
+vocal-splitter-cli song.mp3 --lyrics gigaam --language ru
 vocal-splitter-cli --delete-models                 # delete the downloaded AI models
 vocal-splitter-cli --help
 ```
@@ -151,6 +156,7 @@ vocal-splitter-cli --help
 | `src/hub.rs` | Loading `.safetensors` models and downloading them from Hugging Face |
 | `src/audio.rs` | Decoding (symphonia), resampling (rubato), WAV/MP3 writing |
 | `src/player.rs` | In-app playback with live per-part volume (cpal) |
+| `src/lyrics/gigaam.rs` | GigaAM Multilingual v2 rewritten in Rust: log-mel features, the Zapformer encoder (convolution front end, RoPE attention, language conditioning) and greedy RNN-T decoding with word times |
 | `src/lyrics/` | Whisper lyrics transcription: log-mel spectrogram, the encoder/decoder with a key/value cache, the tokenizer, and the decoding loop of openai-whisper's `transcribe()` (timestamps, temperature fallback), plus skipping silent vocals and writing `.txt`/`.lrc` |
 | `src/bin/gui/main.rs`, `src/bin/cli.rs` | The app window (egui) and the command-line tool |
 | `src/bin/gui/theme.rs`, `src/logo.rs` | The retro look: steel-bordered black fields, segmented progress strip, and the halftone chrome logo (drawn by code at the window's exact pixel size) |
@@ -176,10 +182,20 @@ cargo run --release --example whisper_run -- w/tiny16 w/audio16.wav es --plain |
 python tools/whisper_openai_run.py w/tiny16 w/audio16.wav es | grep SEG > openai.txt  # same as openai-whisper
 ```
 
+GigaAM is checked against the official model (needs `transformers<5`, `hydra-core`,
+`omegaconf`, `sentencepiece`; downloads it from Hugging Face):
+
+```
+python tools/gigaam_ref.py "song (Vocals).wav" g                 # 44.1 kHz vocals from the app
+cargo run --release --example gigaam_check -- g <GigaAM model folder>  # same tokens and word times
+```
+
 The logo font is **Russo One** by Jovanny Lemonad, under the SIL Open Font License
 (`assets/RussoOne-OFL.txt`). On Windows the interface uses Tahoma Bold from your system.
 
 Demucs is by Alexandre Défossez / Meta AI (MIT licence). The model weights are
 downloaded from <https://huggingface.co/adefossez>. Whisper is by OpenAI (MIT licence); its
 weights are downloaded from <https://huggingface.co/openai>, and its tokenizer vocabulary is
-built into the app (`assets/whisper-multilingual-vocab.bin`, from openai-whisper).
+built into the app (`assets/whisper-multilingual-vocab.bin`, from openai-whisper). GigaAM is by
+Sber / SaluteDevices (MIT licence); its weights are downloaded from
+<https://huggingface.co/ai-sage/GigaAM-Multilingual-v2>.

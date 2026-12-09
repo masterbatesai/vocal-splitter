@@ -59,3 +59,10 @@ and assets/whisper-multilingual-vocab.bin and src/lyrics/consts.rs are derived
 from it. Whisper is under the MIT License, Copyright (c) 2022 OpenAI.
 src/lyrics/model.rs is based on candle-transformers (MIT / Apache-2.0),
 Copyright (c) 2023 Hugging Face.
+
+-------------------------------------------------------------------------------
+
+src/lyrics/gigaam.rs is a Rust rewrite of GigaAM Multilingual v2
+(https://huggingface.co/ai-sage/GigaAM-Multilingual-v2,
+https://github.com/salute-developers/GigaAM), MIT License,
+Copyright (c) 2026 Giga (as given in that repository's LICENSE file).

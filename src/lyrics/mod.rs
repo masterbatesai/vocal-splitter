@@ -7,6 +7,7 @@
 //! instrumental parts.
 
 mod consts;
+pub mod gigaam;
 pub mod mel;
 pub mod model;
 pub mod tokenizer;
@@ -15,7 +16,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -29,9 +30,13 @@ use crate::apply::{Cancelled, Planar};
 
 /// The lyrics models offered: (id, label, HuggingFace repo, approximate download in MB, description).
 pub const LYRICS_MODELS: &[(&str, &str, &str, u32, &str)] = &[
-    ("accurate", "Accurate text (slower)", "openai/whisper-large-v3-turbo", 1620, "Whisper large-v3-turbo: fewest misheard words. Uses about 4 GB of memory."),
+    ("accurate", "Accurate text (slower)", "openai/whisper-large-v3-turbo", 1620, "Whisper large-v3-turbo: about 100 languages, fewest misheard words of the two Whisper models. Uses about 4 GB of memory."),
     ("fast", "Fast text (quicker)", "openai/whisper-small", 970, "Whisper small: several times faster, more misheard words. Uses about 1.5 GB of memory."),
+    (GIGAAM, "GigaAM", "ai-sage/GigaAM-Multilingual-v2", 1580, "GigaAM Multilingual v2 by Sber: 21 languages, including Russian, Azerbaijani, Kazakh, Uzbek, Turkmen, English, German, French and Spanish. Fewer mistakes than Whisper in Russian and Azerbaijani, and faster than Accurate. Uses about 3.5 GB of memory."),
 ];
+
+/// id of the GigaAM lyrics model
+pub const GIGAAM: &str = "gigaam";
 
 const SAMPLE_LEN: usize = 224;
 const TEMPERATURES: [f32; 6] = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
@@ -67,6 +72,9 @@ impl Lyrics {
 }
 
 pub fn language_name(code: &str) -> &'static str {
+    if code == "ky" {
+        return "Kyrgyz"; // GigaAM has it, Whisper doesn't
+    }
     LANGUAGES.iter().find(|l| l.0 == code).map(|l| l.1).unwrap_or("Unknown")
 }
 
@@ -82,11 +90,14 @@ pub fn model_label(id: &str) -> &'static str {
 /// Download the model's files if needed; returns its folder.
 pub fn ensure_model(id: &str, progress: &mut dyn FnMut(u64, u64) -> bool) -> Result<PathBuf> {
     let (_, _, repo, size_mb, _) = *LYRICS_MODELS.iter().find(|m| m.0 == id).ok_or_else(|| anyhow!("unknown lyrics model '{id}'"))?;
-    let dir = crate::hub::cache_root().join(format!("whisper-{id}"));
+    let dir = crate::hub::cache_root().join(if id == GIGAAM { "gigaam".to_string() } else { format!("whisper-{id}") });
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let config = dir.join("config.json");
-    if !config.exists() {
-        crate::hub::download(repo, "config.json", &config, &mut |_, _| true)?;
+    let small: &[&str] = if id == GIGAAM { &["e2e_tokenizer.model"] } else { &["config.json"] };
+    for f in small {
+        let path = dir.join(f);
+        if !path.exists() {
+            crate::hub::download(repo, f, &path, &mut |_, _| true)?;
+        }
     }
     let weights = dir.join("model.safetensors");
     if !weights.exists() {
@@ -96,8 +107,19 @@ pub fn ensure_model(id: &str, progress: &mut dyn FnMut(u64, u64) -> bool) -> Res
     Ok(dir)
 }
 
+/// A loaded lyrics model.
 pub struct Transcriber {
     pub id: String,
+    engine: Engine,
+}
+
+enum Engine {
+    Whisper(WhisperEngine),
+    GigaAm(gigaam::GigaAm),
+}
+
+struct WhisperEngine {
+    id: String,
     model: Whisper,
     tok: Tokenizer,
     suppress: Vec<u32>,
@@ -142,21 +164,23 @@ impl Transcriber {
             Some(d) => d.to_path_buf(),
             None => ensure_model(id, progress)?,
         };
-        let cfg_text = fs::read_to_string(dir.join("config.json")).with_context(|| format!("reading {}", dir.join("config.json").display()))?;
-        let config: Config = serde_json::from_str(&cfg_text).context("parsing the Whisper config.json")?;
-        let tok = Tokenizer::new(config.vocab_size)?;
-        let weights = dir.join("model.safetensors");
-        // SAFETY: the file is only read; it is not changed while mapped.
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, &Device::Cpu) }
-            .with_context(|| format!("reading {}", weights.display()))?;
-        let model = Whisper::load(vb, config).with_context(|| format!("loading the lyrics model from {}", weights.display()))?;
-        let mut suppress: Vec<u32> = consts::NON_SPEECH_TOKENS.to_vec();
-        suppress.extend([tok.transcribe, tok.translate, tok.sot, tok.sot_prev, tok.sot_lm, tok.no_speech]);
-        Ok(Self { id: id.to_string(), model, tok, suppress })
+        let engine = if id == GIGAAM {
+            Engine::GigaAm(gigaam::GigaAm::load(&dir)?)
+        } else {
+            Engine::Whisper(WhisperEngine::load(id, &dir)?)
+        };
+        Ok(Self { id: id.to_string(), engine })
     }
 
-    pub fn multilingual_languages(&self) -> &'static [(&'static str, &'static str)] {
-        &LANGUAGES[..self.tok.n_languages]
+    /// The languages this model can be told to use: (code, name).
+    pub fn languages(id: &str) -> Vec<(&'static str, &'static str)> {
+        if id == GIGAAM {
+            gigaam::LANGUAGES.iter().map(|&c| (c, language_name(c))).collect()
+        } else if id == "fast" {
+            LANGUAGES.iter().filter(|l| l.0 != "yue").cloned().collect()
+        } else {
+            LANGUAGES.to_vec()
+        }
     }
 
     /// Transcribe the lyrics from a vocals track. `language`: a code like "en",
@@ -172,7 +196,39 @@ impl Transcriber {
         self.transcribe_with(vocals, samplerate, language, &Settings::default(), progress, log)
     }
 
+    /// Like `transcribe`; `settings` only apply to the Whisper models.
     pub fn transcribe_with(
+        &mut self,
+        vocals: &Planar,
+        samplerate: usize,
+        language: Option<&str>,
+        settings: &Settings,
+        progress: &mut dyn FnMut(f32) -> bool,
+        log: &mut dyn FnMut(&str),
+    ) -> Result<Lyrics> {
+        match &mut self.engine {
+            Engine::Whisper(w) => w.transcribe_with(vocals, samplerate, language, settings, progress, log),
+            Engine::GigaAm(g) => transcribe_gigaam(g, &self.id, vocals, samplerate, language, progress, log),
+        }
+    }
+}
+
+impl WhisperEngine {
+    fn load(id: &str, dir: &Path) -> Result<Self> {
+        let cfg_text = fs::read_to_string(dir.join("config.json")).with_context(|| format!("reading {}", dir.join("config.json").display()))?;
+        let config: Config = serde_json::from_str(&cfg_text).context("parsing the Whisper config.json")?;
+        let tok = Tokenizer::new(config.vocab_size)?;
+        let weights = dir.join("model.safetensors");
+        // SAFETY: the file is only read; it is not changed while mapped.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, &Device::Cpu) }
+            .with_context(|| format!("reading {}", weights.display()))?;
+        let model = Whisper::load(vb, config).with_context(|| format!("loading the lyrics model from {}", weights.display()))?;
+        let mut suppress: Vec<u32> = consts::NON_SPEECH_TOKENS.to_vec();
+        suppress.extend([tok.transcribe, tok.translate, tok.sot, tok.sot_prev, tok.sot_lm, tok.no_speech]);
+        Ok(Self { id: id.to_string(), model, tok, suppress })
+    }
+
+    fn transcribe_with(
         &mut self,
         vocals: &Planar,
         samplerate: usize,
@@ -312,7 +368,29 @@ impl Transcriber {
             s.end = s.end.min(dur).max(s.start);
         }
         if settings.song_mode {
-            segments = segments.into_iter().flat_map(split_sentences).collect();
+            // A word or two stretched over a long instrumental part is made up
+            // ("Thank you." over 30 s of music).
+            segments.retain(|s| {
+                let words = s.text.split_whitespace().count() as f64;
+                s.end - s.start <= 8.0 || words / (s.end - s.start) >= 0.3
+            });
+            // The second pass can find a line again that overlaps one already
+            // found: keep the one with more words.
+            let mut kept: Vec<Segment> = Vec::new();
+            for s in segments {
+                if let Some(prev) = kept.last_mut() {
+                    let overlap = prev.end.min(s.end) - prev.start.max(s.start);
+                    let shorter = (prev.end - prev.start).min(s.end - s.start).max(0.01);
+                    if overlap > 0.5 * shorter {
+                        if s.text.split_whitespace().count() > prev.text.split_whitespace().count() {
+                            *prev = s;
+                        }
+                        continue;
+                    }
+                }
+                kept.push(s);
+            }
+            segments = kept.into_iter().flat_map(split_sentences).collect();
         }
         Ok(Lyrics { language: lang_code, model: self.id.clone(), segments })
     }
@@ -704,6 +782,295 @@ fn uncovered_singing(voiced: &[bool], segments: &[Segment], frames: usize) -> Ve
     gaps
 }
 
+// ---------------------------------------------------------------- GigaAM
+
+/// Max seconds of audio per GigaAM pass (the model handles up to 30).
+const GIGA_CHUNK_S: f64 = 20.0;
+/// Pauses shorter than this stay inside one chunk.
+const GIGA_MERGE_GAP_S: f64 = 0.7;
+const GIGA_PAD_S: f64 = 0.2;
+
+/// Split the singing into chunks of at most GIGA_CHUNK_S, cutting at pauses
+/// (or, inside a long stretch without one, at its quietest moment).
+/// Returns (start, end) in 10 ms frames.
+fn giga_chunks(voiced: &[bool], audio: &[f32]) -> Vec<(usize, usize)> {
+    let n = voiced.len();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if voiced[i] {
+            let a = i;
+            while i < n && voiced[i] {
+                i += 1;
+            }
+            match runs.last_mut() {
+                Some(last) if (a - last.1) as f64 / 100.0 < GIGA_MERGE_GAP_S => last.1 = i,
+                _ => runs.push((a, i)),
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let max = (GIGA_CHUNK_S * 100.0) as usize;
+    let pad = (GIGA_PAD_S * 100.0) as usize;
+    let energy = |f: usize| -> f32 { audio[f * HOP..((f + 1) * HOP).min(audio.len())].iter().map(|x| x * x).sum() };
+    // split runs that are too long at their quietest frame
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    for (mut a, b) in runs {
+        while b - a > max - 2 * pad {
+            let lo = a + (max - 2 * pad) / 2;
+            let hi = a + max - 2 * pad;
+            let cut = (lo..hi).min_by(|&x, &y| energy(x).total_cmp(&energy(y))).unwrap_or(hi);
+            pieces.push((a, cut));
+            a = cut;
+        }
+        pieces.push((a, b));
+    }
+    // group neighbouring pieces into chunks
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in pieces {
+        let (a, b) = (a.saturating_sub(pad), (b + pad).min(n));
+        match chunks.last_mut() {
+            Some(c) if b - c.0 <= max && a <= c.1 + 100 => c.1 = b,
+            _ => chunks.push((a, b)),
+        }
+    }
+    chunks
+}
+
+/// Likely languages, from the letters in a first transcription (GigaAM's own
+/// automatic mode easily writes Azerbaijani with Turkmen spelling, or one
+/// language for part of a song and another for the rest).
+fn language_candidates(text: &str) -> Vec<&'static str> {
+    let has = |set: &str| text.chars().filter(|c| set.contains(c.to_lowercase().next().unwrap_or(*c))).count();
+    let cyr = text.chars().filter(|c| ('\u{0400}'..='\u{04FF}').contains(c)).count();
+    let lat = text.chars().filter(|c| c.is_ascii_alphabetic() || ('\u{00C0}'..='\u{024F}').contains(c) || *c == 'ə' || *c == 'Ə').count();
+    if text.chars().any(|c| ('\u{10A0}'..='\u{10FF}').contains(&c)) {
+        return vec!["ka"];
+    }
+    if text.chars().any(|c| ('\u{0530}'..='\u{058F}').contains(&c)) {
+        return vec!["hy"];
+    }
+    let mut scored: Vec<(&'static str, usize)> = if cyr >= lat {
+        vec![
+            ("kk", has("әғқңөұүһі")),
+            ("ky", has("ңөү")),
+            ("be", has("ўі")),
+            ("ba", has("ҡғҙҫәөүңһ")),
+            ("tt", has("әөүҗңһ")),
+            ("tg", has("ғӣқӯҳҷ")),
+        ]
+    } else {
+        vec![
+            ("az", has("əğışçöü") + 2 * has("ə")),
+            ("tk", has("ýňžäöüşç") + 2 * has("ýň")),
+            // Uzbek writes o‘ and g‘ (an apostrophe alone is just English)
+            ("uz", text.matches("o‘").count() + text.matches("g‘").count() + text.matches("oʻ").count() + text.matches("gʻ").count()),
+            ("ro", has("ăâîșț")),
+            ("pl", has("ąęłńśźżć")),
+            ("de", has("ßäöü")),
+            ("es", has("ñ¿¡á")),
+            ("fr", has("éèêëàçœ")),
+            ("pt", has("ãõ")),
+            ("it", has("àèìòù")),
+        ]
+    };
+    scored.retain(|s| s.1 > 0);
+    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut out: Vec<&'static str> = vec![if cyr >= lat { "ru" } else { "en" }];
+    // Turkic spellings: compare Azerbaijani and Turkmen even if only one shows up
+    if scored.iter().any(|s| s.0 == "az" || s.0 == "tk") {
+        out = vec!["az", "tk"];
+    }
+    for (code, _) in scored {
+        if out.len() >= 3 {
+            break;
+        }
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    out
+}
+
+/// A word that's only a held vowel, like "Eeee" or "Ааа."
+fn is_held_vowel(word: &str) -> bool {
+    let letters: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).flat_map(|c| c.to_lowercase()).collect();
+    letters.len() >= 3 && letters.iter().all(|&c| c == letters[0])
+        || letters.len() == 1 && word.chars().filter(|c| c.is_alphabetic()).count() == 1 && "eэе".contains(letters[0])
+}
+
+/// Group timed words into lyric lines: at sentence ends, pauses, commas in
+/// longer lines, or after 12 words.
+fn words_to_lines(words: &[gigaam::Word]) -> Vec<Segment> {
+    let words: Vec<&gigaam::Word> = words.iter().filter(|w| !is_held_vowel(&w.text)).collect();
+    let mut lines = Vec::new();
+    let mut cur: Vec<&gigaam::Word> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        cur.push(w);
+        let last = w.text.chars().last().unwrap_or(' ');
+        let pause = words.get(i + 1).map(|n| n.start - w.end).unwrap_or(f64::INFINITY);
+        let end = matches!(last, '.' | '!' | '?' | '…')
+            || pause >= 0.6
+            || (matches!(last, ',' | ';' | ':') && cur.len() >= 6)
+            || cur.len() >= 12;
+        if end {
+            let text = cur.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            let text = text.trim_end_matches([',', ';', ':']).to_string();
+            lines.push(Segment { start: cur[0].start, end: cur[cur.len() - 1].end, text });
+            cur.clear();
+        }
+    }
+    lines
+}
+
+fn transcribe_gigaam(
+    g: &gigaam::GigaAm,
+    id: &str,
+    vocals: &Planar,
+    samplerate: usize,
+    language: Option<&str>,
+    progress: &mut dyn FnMut(f32) -> bool,
+    log: &mut dyn FnMut(&str),
+) -> Result<Lyrics> {
+    let mono = to_mono_16k(vocals, samplerate)?;
+    let voiced = voice_activity(&mono);
+    let chunks = giga_chunks(&voiced, &mono);
+    if std::env::var_os("VS_LYRICS_DEBUG").is_some() {
+        eprintln!("  chunks: {:?}", chunks.iter().map(|c| (c.0 as f64 / 100.0, c.1 as f64 / 100.0)).collect::<Vec<_>>());
+    }
+    if chunks.is_empty() {
+        log("No singing found in the vocals.");
+        return Ok(Lyrics { language: language.unwrap_or("ru").to_string(), model: id.to_string(), segments: vec![] });
+    }
+    if let Some(code) = language {
+        if !gigaam::LANGUAGES.contains(&code) {
+            bail!("GigaAM doesn't support {} - choose another language, or a Whisper model", language_name(code));
+        }
+    }
+    let audio_of = |(a, b): (usize, usize)| -> (usize, Vec<f32>) {
+        let start = a * HOP;
+        let want = gigaam::chunk_len((b - a) * HOP).min(gigaam::MAX_SAMPLES.max((b - a) * HOP));
+        let mut v: Vec<f32> = mono[start..(start + want).min(mono.len())].to_vec();
+        v.resize(want, 0.0);
+        (start, v)
+    };
+    let voiced_in = |(a, b): (usize, usize)| voiced[a..b].iter().filter(|&&v| v).count();
+    // work units: one per chunk, plus the language check
+    let total = chunks.len() as f32 + if language.is_none() { 2.0 } else { 0.0 };
+    let mut done = 0f32;
+    let mut cached: Option<(usize, gigaam::Decoded)> = None;
+
+    // ---- language: try the likely ones on the chunk with the most singing
+    let lang: &str = match language {
+        Some(code) => code,
+        None => {
+            let probe = (0..chunks.len()).max_by_key(|&i| voiced_in(chunks[i])).unwrap();
+            let (_, audio) = audio_of(chunks[probe]);
+            let first = g.decode(&g.encode(&audio, None)?, audio.len())?;
+            done += 1.0;
+            if !progress(done / total) {
+                return Err(Cancelled.into());
+            }
+            let candidates = language_candidates(&g.text(&first.tokens));
+            let mut tries: Vec<(&'static str, gigaam::Decoded)> = Vec::new();
+            for code in &candidates {
+                let d = g.decode(&g.encode(&audio, Some(code))?, audio.len())?;
+                if std::env::var_os("VS_LYRICS_DEBUG").is_some() {
+                    eprintln!("  language {code}: logprob {:.3}  {}", d.avg_logprob, g.text(&d.tokens));
+                }
+                tries.push((code, d));
+                let k = candidates.iter().position(|c| c == code).unwrap_or(0) + 1;
+                if !progress((done + k as f32 / candidates.len() as f32) / total) {
+                    return Err(Cancelled.into());
+                }
+            }
+            done += 1.0;
+            // The most confident one, among those that heard about as many
+            // words as the best (a wrong language can make it hear nothing,
+            // which also looks "confident").
+            let most = tries.iter().map(|t| t.1.tokens.len()).max().unwrap_or(0);
+            let (code, d) = tries
+                .into_iter()
+                .filter(|t| t.1.tokens.len() * 2 >= most)
+                .max_by(|a, b| a.1.avg_logprob.total_cmp(&b.1.avg_logprob))
+                .unwrap();
+            log(&format!("Language: {} (detected)", language_name(code)));
+            cached = Some((probe, d));
+            code
+        }
+    };
+
+    // ---- transcribe each chunk
+    let debug = std::env::var_os("VS_LYRICS_DEBUG").is_some();
+    // Timed words of the chunk (a, b). GigaAM sometimes returns nothing at all
+    // for a chunk with singing, typically when it opens with a long held note
+    // or humming; then the chunk is split at a quiet moment and tried again.
+    fn words_in(
+        g: &gigaam::GigaAm,
+        lang: &str,
+        mono: &[f32],
+        voiced: &[bool],
+        (a, b): (usize, usize),
+        first: Option<gigaam::Decoded>,
+        depth: usize,
+        debug: bool,
+    ) -> Result<Vec<gigaam::Word>> {
+        let start = a * HOP;
+        let want = gigaam::chunk_len((b - a) * HOP);
+        let mut audio: Vec<f32> = mono[start..(start + want).min(mono.len())].to_vec();
+        audio.resize(want, 0.0);
+        let d = match first {
+            Some(d) => d,
+            None => g.decode(&g.encode(&audio, Some(lang))?, audio.len())?,
+        };
+        let offset = start as f64 / SAMPLE_RATE as f64;
+        let words: Vec<gigaam::Word> =
+            g.words(&d).into_iter().map(|w| gigaam::Word { start: w.start + offset, end: w.end + offset, ..w }).collect();
+        if debug {
+            eprintln!("  {}chunk {:.1}-{:.1}s: {}", "  ".repeat(depth), a as f64 / 100.0, b as f64 / 100.0, g.text(&d.tokens));
+        }
+        let singing = voiced[a..b].iter().filter(|&&v| v).count() as f64 / 100.0;
+        if depth < 3 && singing >= 4.0 && (words.len() as f64) < 0.25 * singing {
+            // cut at the quietest 10 ms in the middle third
+            let energy = |f: usize| -> f32 { mono[f * HOP..((f + 1) * HOP).min(mono.len())].iter().map(|x| x * x).sum() };
+            let third = (b - a) / 3;
+            let cut = (a + third..b - third).min_by(|&x, &y| energy(x).total_cmp(&energy(y))).unwrap_or((a + b) / 2);
+            let mut retry = words_in(g, lang, mono, voiced, (a, cut), None, depth + 1, debug)?;
+            retry.extend(words_in(g, lang, mono, voiced, (cut, b), None, depth + 1, debug)?);
+            if retry.len() > words.len() {
+                return Ok(retry);
+            }
+        }
+        Ok(words)
+    }
+    let mut segments: Vec<Segment> = Vec::new();
+    for (i, &c) in chunks.iter().enumerate() {
+        let first = match cached.take() {
+            Some((p, d)) if p == i => Some(d),
+            other => {
+                cached = other;
+                None
+            }
+        };
+        let words = words_in(g, lang, &mono, &voiced, c, first, 0, debug)?;
+        for line in words_to_lines(&words) {
+            log(&format!("[{}] {}", lrc_time(line.start), line.text));
+            segments.push(line);
+        }
+        done += 1.0;
+        if !progress((done / total).min(0.99)) {
+            return Err(Cancelled.into());
+        }
+    }
+    let dur = mono.len() as f64 / SAMPLE_RATE as f64;
+    segments.retain(|s| s.text.chars().any(|c| c.is_alphanumeric()) && !is_known_hallucination(&s.text));
+    for s in segments.iter_mut() {
+        s.end = s.end.min(dur).max(s.start);
+    }
+    Ok(Lyrics { language: lang.to_string(), model: id.to_string(), segments })
+}
+
 // ---------------------------------------------------------------- output
 
 /// `mm:ss.xx`, as used in .lrc files
@@ -789,6 +1156,37 @@ mod tests {
         assert_eq!(to_text(&l), "one\ntwo\n\nthree\n");
         let lrc = to_lrc(&l, "Song");
         assert!(lrc.contains("[00:01.00]one\n[00:03.00]two\n[00:04.00]\n[00:10.00]three\n[00:11.00]\n"), "{lrc}");
+    }
+
+    #[test]
+    fn gigaam_language_candidates() {
+        assert_eq!(language_candidates("Я провёл пять ночей и пять дней"), vec!["ru"]);
+        assert_eq!(language_candidates("I've been lonely too long")[0], "en");
+        let c = language_candidates("Ýene öldüm men ahysen mende");
+        assert!(c.contains(&"az") && c.contains(&"tk"));
+        assert_eq!(language_candidates("Sən evlisən, biri yandan ərin")[0], "az");
+        assert!(language_candidates("Мен сені сағындым, қазақ").contains(&"kk"));
+    }
+
+    #[test]
+    fn gigaam_lines() {
+        let w = |t: &str, a: f64, b: f64| gigaam::Word { text: t.into(), start: a, end: b };
+        let words = vec![
+            w("Eeee", 0.0, 1.0),
+            w("Hello", 1.0, 1.3),
+            w("my", 1.3, 1.5),
+            w("friend.", 1.5, 2.0),
+            w("How", 2.1, 2.3),
+            w("are", 2.3, 2.5),
+            w("you", 2.5, 2.8),
+            w("today,", 2.8, 3.2),
+            w("again", 4.5, 5.0),
+        ];
+        let lines = words_to_lines(&words);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["Hello my friend.", "How are you today", "again"]);
+        assert_eq!((lines[1].start, lines[1].end), (2.1, 3.2));
+        assert!(is_held_vowel("Eeeee.") && is_held_vowel("Ааа") && !is_held_vowel("Leyla") && !is_held_vowel("Oh"));
     }
 
     #[test]
