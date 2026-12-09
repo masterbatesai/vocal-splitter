@@ -125,8 +125,8 @@ fn debug_template() -> Result<Vec<u8>> {
 }
 
 /// Output names of the debug graph, after "spec" and "wave".
-pub const DEBUG_STAGES: [&str; 18] = [
-    "enc0", "tenc0", "enc1", "tenc1", "enc2", "tenc2", "enc3", "tenc3", "tr", "tr_t",
+pub const DEBUG_STAGES: [&str; 24] = [
+    "norm", "norm_t", "enc0_conv", "enc0_gelu", "enc0_dconv", "tenc0_conv", "enc0", "tenc0", "enc1", "tenc1", "enc2", "tenc2", "enc3", "tenc3", "tr", "tr_t",
     "dec0", "tdec0", "dec1", "tdec1", "dec2", "tdec2", "dec3", "tdec3",
 ];
 
@@ -195,11 +195,13 @@ pub struct Core {
 /// The slot of the session that is currently alive.
 static LIVE: Mutex<Option<Arc<Mutex<Option<Session>>>>> = Mutex::new(None);
 
+use ort::session::builder::GraphOptimizationLevel as Level;
+
 fn build_session(sources: usize, tensors: &HashMap<String, Tensor>, gpu: bool) -> Result<Session> {
-    build_session_from(template(sources)?, tensors, gpu)
+    build_session_from(template(sources)?, tensors, gpu, Level::Level3)
 }
 
-fn build_session_from(mut bytes: Vec<u8>, tensors: &HashMap<String, Tensor>, gpu: bool) -> Result<Session> {
+fn build_session_from(mut bytes: Vec<u8>, tensors: &HashMap<String, Tensor>, gpu: bool, level: Level) -> Result<Session> {
     let env = environment()?;
     let mut keys: Vec<&String> = tensors.keys().collect();
     keys.sort();
@@ -207,7 +209,7 @@ fn build_session_from(mut bytes: Vec<u8>, tensors: &HashMap<String, Tensor>, gpu
         bytes.extend(initializer(&format!("m.{k}"), &tensors[k])?);
     }
     let mut b = Session::builder(env)?;
-    b = b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3).map_err(|e| anyhow!("{e}"))?;
+    b = b.with_optimization_level(level).map_err(|e| anyhow!("{e}"))?;
     // Planning all buffers up front doubles the peak memory; DirectML also requires it off.
     b = b.with_memory_pattern(false).map_err(|e| anyhow!("{e}"))?;
     // Don't busy-wait between work items: that keeps every core at 100% and
@@ -251,12 +253,83 @@ fn check_output(what: &str, out: &[f32], input_peak: f32) -> Result<()> {
     Ok(())
 }
 
+/// Set by `--bench`, which measures the graphics card even when it is wrong.
+pub static SKIP_GPU_SELF_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Result of the graphics-card self-test, done once per run of the app.
+static GPU_SELF_TEST: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+
 /// Prepare the ONNX Runtime engine for a model. The session is built right
-/// away (so a failure shows up now), and becomes the live one.
+/// away (so a failure shows up now), and becomes the live one. On the graphics
+/// card, the first model is also checked against the processor.
 pub fn build(sources: usize, tensors: HashMap<String, Tensor>, mag_shape: [usize; 4], mix_shape: [usize; 3], gpu: bool) -> Result<Core> {
+    if gpu {
+        if let Some(Err(e)) = GPU_SELF_TEST.get() {
+            bail!("the graphics card failed the self-test: {e}");
+        }
+    }
     let core = Core { slot: Arc::new(Mutex::new(None)), sources, gpu, tensors, mag_shape, mix_shape };
     core.activate()?;
+    if gpu && !SKIP_GPU_SELF_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        GPU_SELF_TEST
+            .get_or_init(|| self_test(&core).map_err(|e| format!("{e:#}")))
+            .clone()
+            .map_err(|e| anyhow!("the graphics card failed the self-test: {e}"))?;
+    }
     Ok(core)
+}
+
+/// Deterministic test input in the range of normalised audio.
+fn test_signal(n: usize, seed: u64) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 3.4
+        })
+        .collect()
+}
+
+/// Similarity of two signals in dB (higher is closer).
+pub fn match_db(reference: &[f32], other: &[f32]) -> f64 {
+    let (mut sig, mut err) = (0f64, 0f64);
+    for (a, b) in reference.iter().zip(other) {
+        sig += (*a as f64).powi(2);
+        err += (*a as f64 - *b as f64).powi(2);
+    }
+    if !err.is_finite() {
+        return f64::NAN;
+    }
+    10.0 * (sig / err.max(1e-30)).log10()
+}
+
+/// Run one test piece on the graphics card and on the processor and compare.
+fn self_test(core: &Core) -> Result<()> {
+    let mag = test_signal(core.mag_shape.iter().product(), 1);
+    let mix = test_signal(core.mix_shape.iter().product(), 2);
+    let (gs, gw) = core.run(mag.clone(), mix.clone())?;
+    let mut cpu = build_session(core.sources, &core.tensors, false)?;
+    let (cs, cw) = run_session(&mut cpu, core.mag_shape, mag, core.mix_shape, mix, None)?;
+    drop(cpu);
+    let db = match_db(&cs, &gs).min(match_db(&cw, &gw));
+    if !(db > 40.0) {
+        bail!("its result differs from the processor's ({db:.0} dB)");
+    }
+    Ok(())
+}
+
+fn run_session(s: &mut Session, mag_shape: [usize; 4], mag: Vec<f32>, mix_shape: [usize; 3], mix: Vec<f32>, opts: Option<&ort::session::RunOptions>) -> Result<(Vec<f32>, Vec<f32>)> {
+    use ort::value::Tensor as OTensor;
+    let m = OTensor::from_array((mag_shape.map(|d| d as i64).to_vec(), mag))?;
+    let x = OTensor::from_array((mix_shape.map(|d| d as i64).to_vec(), mix))?;
+    let inputs = ort::inputs!["mag" => m, "mix" => x];
+    let out = match opts {
+        Some(o) => s.run_with_options(inputs, o)?,
+        None => s.run(inputs)?,
+    };
+    let spec = out["spec"].try_extract_tensor::<f32>()?.1.to_vec();
+    let wave = out["wave"].try_extract_tensor::<f32>()?.1.to_vec();
+    Ok((spec, wave))
 }
 
 impl Core {
@@ -281,11 +354,8 @@ impl Core {
     /// mag: (1, 2C, F, T) raw complex-as-channels spectrogram; mix: (1, C, L).
     /// Returns (spec (1, S, 2C, F, T), wave (1, S, C, L)) flattened.
     pub fn run(&self, mag: Vec<f32>, mix: Vec<f32>) -> Result<(Vec<f32>, Vec<f32>)> {
-        use ort::value::Tensor as OTensor;
         self.activate()?;
         let (mag_peak, mix_peak) = (peak(&mag), peak(&mix));
-        let m = OTensor::from_array((self.mag_shape.map(|d| d as i64).to_vec(), mag))?;
-        let x = OTensor::from_array((self.mix_shape.map(|d| d as i64).to_vec(), mix))?;
         let mut opts = ort::session::RunOptions::new()?;
         if !self.gpu {
             // Give the working memory back after each piece.
@@ -293,74 +363,56 @@ impl Core {
         }
         let mut slot = self.slot.lock().map_err(|_| anyhow!("engine poisoned"))?;
         let s = slot.as_mut().ok_or_else(|| anyhow!("engine was unloaded"))?;
-        let out = s.run_with_options(ort::inputs!["mag" => m, "mix" => x], &opts)?;
-        let (_, spec) = out["spec"].try_extract_tensor::<f32>()?;
-        let (_, wave) = out["wave"].try_extract_tensor::<f32>()?;
+        let (spec, wave) = run_session(s, self.mag_shape, mag, self.mix_shape, mix, Some(&opts))?;
         let what = if self.gpu { "the graphics card" } else { "ONNX Runtime" };
-        check_output(what, spec, mag_peak)?;
-        check_output(what, wave, mix_peak)?;
-        Ok((spec.to_vec(), wave.to_vec()))
+        check_output(what, &spec, mag_peak)?;
+        check_output(what, &wave, mix_peak)?;
+        Ok((spec, wave))
     }
 }
 
 /// One stage of [`gpu_diagnose`]: how close the graphics card's activations are
-/// to the processor's (dB, higher is closer), and whether they hold NaN/inf.
+/// to the processor's (dB, higher is closer) at each ONNX Runtime optimisation
+/// level, and the number of NaN/inf values at the default level.
 pub struct StageCheck {
     pub stage: String,
-    pub snr_db: f64,
+    pub snr_db: Vec<f64>,
     pub invalid: usize,
-    pub gpu_max: f32,
 }
 
+/// Names of the optimisation levels [`gpu_diagnose`] tries (the app uses the last).
+pub const DIAG_LEVELS: [&str; 4] = ["off", "basic", "extended", "all"];
+
 /// Run the debug graph of a 4-source model on the processor and on the
-/// graphics card, and compare every stage. Finds where the graphics card goes wrong.
+/// graphics card (at every optimisation level), and compare every stage.
+/// Finds where the graphics card goes wrong. Inputs are raw (not normalised).
 pub fn gpu_diagnose(tensors: &HashMap<String, Tensor>, mag_shape: [usize; 4], mag: Vec<f32>, mix_shape: [usize; 3], mix: Vec<f32>) -> Result<Vec<StageCheck>> {
     use ort::value::Tensor as OTensor;
     let mut names = vec!["spec", "wave"];
     names.extend(DEBUG_STAGES);
-    let mut results: Vec<Vec<Vec<f32>>> = Vec::new();
-    for gpu in [false, true] {
-        let mut s = build_session_from(debug_template()?, tensors, gpu)?;
+    let mut reference: Vec<Vec<f32>> = Vec::new();
+    let mut checks: Vec<StageCheck> = names.iter().map(|n| StageCheck { stage: n.to_string(), snr_db: Vec::new(), invalid: 0 }).collect();
+    let runs = [(false, Level::Level3), (true, Level::Disable), (true, Level::Level1), (true, Level::Level2), (true, Level::Level3)];
+    for (gpu, level) in runs {
+        let mut s = build_session_from(debug_template()?, tensors, gpu, level)?;
         let m = OTensor::from_array((mag_shape.map(|d| d as i64).to_vec(), mag.clone()))?;
         let x = OTensor::from_array((mix_shape.map(|d| d as i64).to_vec(), mix.clone()))?;
         let out = s.run(ort::inputs!["mag" => m, "mix" => x])?;
-        let mut v = Vec::new();
-        for n in &names {
-            v.push(out[*n].try_extract_tensor::<f32>()?.1.to_vec());
-        }
-        results.push(v);
-    }
-    let mut order: Vec<usize> = (2..names.len()).collect();
-    order.extend([0, 1]);
-    Ok(order
-        .into_iter()
-        .map(|i| {
-            let (c, g) = (&results[0][i], &results[1][i]);
-            let invalid = g.iter().filter(|v| !v.is_finite()).count();
-            let (mut sig, mut err) = (0f64, 0f64);
-            for (a, b) in c.iter().zip(g) {
-                if b.is_finite() {
-                    sig += (*a as f64).powi(2);
-                    err += (*a as f64 - *b as f64).powi(2);
-                }
-            }
-            let snr_db = if invalid > 0 { f64::NAN } else { 10.0 * (sig / err.max(1e-30)).log10() };
-            let gpu_max = g.iter().filter(|v| v.is_finite()).fold(0f32, |m, v| m.max(v.abs()));
-            StageCheck { stage: names[i].to_string(), snr_db, invalid, gpu_max }
-        })
-        .collect())
-}
-
-impl Drop for Core {
-    fn drop(&mut self) {
-        if let Ok(mut live) = LIVE.lock() {
-            if live.as_ref().is_some_and(|l| Arc::ptr_eq(l, &self.slot)) {
-                *live = None;
+        for (i, n) in names.iter().enumerate() {
+            let v = out[*n].try_extract_tensor::<f32>()?.1;
+            if !gpu {
+                reference.push(v.to_vec());
+            } else {
+                checks[i].snr_db.push(match_db(&reference[i], v));
+                checks[i].invalid = v.iter().filter(|x| !x.is_finite()).count();
             }
         }
     }
+    // stages in order, then the final outputs
+    let last: Vec<StageCheck> = checks.drain(..2).collect();
+    checks.extend(last);
+    Ok(checks)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

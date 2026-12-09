@@ -178,8 +178,8 @@ impl HTDemucs {
         Ok(Self { spectro, cfg, net: None, onnx: Some(core), device: device.clone() })
     }
 
-    /// The raw inputs of the network for one piece of `training_length()`
-    /// samples, as the ONNX graph takes them: (mag, its shape, mix, its shape).
+    /// The raw (not normalised) inputs of the network for one piece of
+    /// `training_length()` samples: (mag, its shape, mix, its shape).
     pub fn network_inputs(&self, mix: &[Vec<f32>]) -> (Vec<f32>, [usize; 4], Vec<f32>, [usize; 3]) {
         let ch = self.cfg.audio_channels;
         let train = self.training_length();
@@ -257,7 +257,18 @@ impl HTDemucs {
 
         let onnx_fits = self.onnx.as_ref().is_some_and(|o| o.mag_shape == [1, ch * 2, nbins, frames] && o.mix_shape == [1, ch, work_len]);
         let (xv, xtv) = if onnx_fits {
-            self.onnx.as_ref().unwrap().run(mag, tv)?
+            // The ONNX graph takes and gives normalised values; the mean/std maths
+            // stays here (it went wrong on an NVIDIA card with DirectML).
+            let (mean, std) = normalize(&mut mag);
+            let (meant, stdt) = normalize(&mut tv);
+            let (mut xv, mut xtv) = self.onnx.as_ref().unwrap().run(mag, tv)?;
+            for v in xv.iter_mut() {
+                *v = (*v as f64 * std + mean) as f32;
+            }
+            for v in xtv.iter_mut() {
+                *v = (*v as f64 * stdt + meant) as f32;
+            }
+            (xv, xtv)
         } else if let Some(net) = &self.net {
             self.net_forward(net, mag, tv, nbins, frames, work_len)?
         } else {

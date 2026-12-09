@@ -16,10 +16,13 @@ for src, debug in jobs:
     L = int(m.segment * m.samplerate)
     mix = torch.randn(1, m.audio_channels, L) * 0.1
     mag = m._magnitude(m._spec(mix))
+    if not debug:  # the app passes normalised inputs
+        mag = (mag - mag.mean()) / (1e-5 + mag.std())
+        mix = (mix - mix.mean()) / (1e-5 + mix.std())
     buf = io.BytesIO()
     with torch.no_grad():
         outs = ["spec", "wave"] + (debug_names(m) if debug else [])
-        torch.onnx.export(Core(m, debug).eval(), (mag, mix), buf, input_names=["mag", "mix"], output_names=outs,
+        torch.onnx.export(Core(m, debug, norm_inside=debug).eval(), (mag, mix), buf, input_names=["mag", "mix"], output_names=outs,
                           opset_version=17, dynamo=False, do_constant_folding=False)
     g = onnx.load_from_string(buf.getvalue())
     names = {i.name for i in g.graph.initializer}

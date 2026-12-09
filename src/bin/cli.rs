@@ -185,6 +185,8 @@ fn bench(args: &Args) -> Result<()> {
     println!("Vocal Splitter {} engine test | model {name} | {} processor threads", env!("CARGO_PKG_VERSION"),
              std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
     print_graphics_cards();
+    // Measure the graphics card even if it fails the app's self-test.
+    vocal_splitter::onnx::SKIP_GPU_SELF_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
     let dir = match &args.model_dir {
         Some(d) => d.clone(),
         None => {
@@ -302,18 +304,31 @@ fn bench(args: &Args) -> Result<()> {
         drop(m);
         match vocal_splitter::onnx::gpu_diagnose(&tensors, ms, mag, xs, mx) {
             Ok(stages) => {
-                println!("{:<8} {:>12} {:>10} {:>12}", "stage", "match (dB)", "NaN/inf", "largest");
-                let mut first_bad = None;
-                for st in &stages {
-                    let bad = st.invalid > 0 || !(st.snr_db > 40.0);
-                    if bad && first_bad.is_none() {
-                        first_bad = Some(st.stage.clone());
-                    }
-                    println!("{:<8} {:>12.1} {:>10} {:>12.3e}{}", st.stage, st.snr_db, st.invalid, st.gpu_max, if bad { "  <--" } else { "" });
+                use vocal_splitter::onnx::DIAG_LEVELS;
+                println!("Match with the processor in dB (40+ is right), by ONNX Runtime optimisation level:");
+                print!("{:<11}", "stage");
+                for l in DIAG_LEVELS {
+                    print!("{l:>9}");
                 }
-                match first_bad {
-                    Some(s) => println!("\nFirst wrong stage: {s}"),
-                    None => println!("\nEvery stage matched this time."),
+                println!("  NaN/inf");
+                let mut first_bad: Vec<Option<String>> = vec![None; DIAG_LEVELS.len()];
+                for st in &stages {
+                    print!("{:<11}", st.stage);
+                    for (k, db) in st.snr_db.iter().enumerate() {
+                        let bad = !(*db > 40.0);
+                        if bad && first_bad[k].is_none() {
+                            first_bad[k] = Some(st.stage.clone());
+                        }
+                        print!("{:>8.0}{}", db, if bad { "!" } else { " " });
+                    }
+                    println!("  {}", st.invalid);
+                }
+                println!();
+                for (l, f) in DIAG_LEVELS.iter().zip(&first_bad) {
+                    match f {
+                        Some(s) => println!("Optimisation {l}: first wrong stage {s}"),
+                        None => println!("Optimisation {l}: every stage right"),
+                    }
                 }
             }
             Err(e) => println!("check failed: {e:#}"),

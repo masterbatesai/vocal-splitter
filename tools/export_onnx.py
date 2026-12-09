@@ -45,23 +45,34 @@ torch.nn.MultiheadAttention.forward = chunked_mha
 
 
 class Core(torch.nn.Module):
-    def __init__(self, m, debug=False):
+    def __init__(self, m, debug=False, norm_inside=True):
         super().__init__()
         self.m = m
         self.debug = debug  # also output the activations after each stage
+        # False: inputs come normalised and outputs leave normalised (the app
+        # does the mean/std maths; it went wrong on some graphics cards).
+        self.norm_inside = norm_inside
 
     def forward(self, mag, mix):
         m = self.m
         x = mag
         B, C, Fq, T = x.shape
-        mean = x.mean(dim=(1, 2, 3), keepdim=True)
-        std = x.std(dim=(1, 2, 3), keepdim=True)
-        x = (x - mean) / (1e-5 + std)
         xt = mix
-        meant = xt.mean(dim=(1, 2), keepdim=True)
-        stdt = xt.std(dim=(1, 2), keepdim=True)
-        xt = (xt - meant) / (1e-5 + stdt)
         dbg = []
+        if self.norm_inside:
+            mean = x.mean(dim=(1, 2, 3), keepdim=True)
+            std = x.std(dim=(1, 2, 3), keepdim=True)
+            x = (x - mean) / (1e-5 + std)
+            meant = xt.mean(dim=(1, 2), keepdim=True)
+            stdt = xt.std(dim=(1, 2), keepdim=True)
+            xt = (xt - meant) / (1e-5 + stdt)
+        if self.debug:
+            e0, t0 = m.encoder[0], m.tencoder[0]
+            c = e0.conv(x)
+            g = torch.nn.functional.gelu(e0.norm1(c))
+            b_, c_, f_, t_ = g.shape
+            d = e0.dconv(g.permute(0, 2, 1, 3).reshape(-1, c_, t_)).view(b_, f_, c_, t_).permute(0, 2, 1, 3)
+            dbg += [x, xt, c, g, d, t0.conv(xt)]
         saved, saved_t, lengths, lengths_t = [], [], [], []
         for idx, encode in enumerate(m.encoder):
             lengths.append(x.shape[-1])
@@ -111,8 +122,11 @@ class Core(torch.nn.Module):
                     xt, _ = tdec(xt, skip, length_t)
             dbg += [x, xt]
         S = len(m.sources)
-        x = x.view(B, S, -1, Fq, T) * std[:, None] + mean[:, None]
-        xt = xt.view(B, S, -1, mix.shape[-1]) * stdt[:, None] + meant[:, None]
+        x = x.view(B, S, -1, Fq, T)
+        xt = xt.view(B, S, -1, mix.shape[-1])
+        if self.norm_inside:
+            x = x * std[:, None] + mean[:, None]
+            xt = xt * stdt[:, None] + meant[:, None]
         if self.debug:
             return (x, xt, *dbg)
         return x, xt
@@ -120,7 +134,7 @@ class Core(torch.nn.Module):
 
 def debug_names(m):
     d = len(m.encoder)
-    return ([f"{b}{i}" for i in range(d) for b in ("enc", "tenc")] + ["tr", "tr_t"]
+    return (["norm", "norm_t", "enc0_conv", "enc0_gelu", "enc0_dconv", "tenc0_conv"] + [f"{b}{i}" for i in range(d) for b in ("enc", "tenc")] + ["tr", "tr_t"]
             + [f"{b}{i}" for i in range(d) for b in ("dec", "tdec")])
 
 

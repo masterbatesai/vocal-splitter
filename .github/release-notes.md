@@ -2,6 +2,11 @@
 
 **Download `VocalSplitter-…-windows-x64.zip` below, unzip it, and run `VocalSplitter.exe`.** Keep the `.dll` files next to it. It needs 64-bit Windows 10 or 11.
 
+### New in 1.3.0-beta.4
+- **Graphics card fix attempt:** on an NVIDIA RTX 3060 Ti the graphics card was 13x faster but gave a wrong result from the very first step. The step that scales the sound to a standard level now runs in the app instead of on the graphics card.
+- **Self-test:** the first time the app uses the graphics card, it checks one test piece against the processor. If they differ, it uses the processor instead, so a graphics card that gets it wrong can no longer spoil a song.
+- **`engine-test.bat`** checks more steps inside the model, with each of ONNX Runtime's optimisation levels, in case the graphics card is still wrong.
+
 ### New in 1.3.0-beta.3
 - **Progress outside the window:** the taskbar button fills with a progress bar while separating or writing out lyrics, and the window title shows the percentage (so it's also in the taskbar preview).
 - **Fixed: "ə" in the log** looked too big and bold. Letters the log font lacks now come from a regular-weight font.
