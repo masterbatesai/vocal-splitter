@@ -7,24 +7,26 @@ usage: make_onnx_templates.py HTDEMUCS.safetensors HTDEMUCS_6S.safetensors OUT_D
 import sys, zlib, io
 import onnx, torch
 from demucs.hf import load_safetensors_model
-from export_onnx import Core
+from export_onnx import Core, debug_names
 
 torch.backends.mha.set_fastpath_enabled(False)
-for src in sys.argv[1:3]:
+jobs = [(sys.argv[1], False), (sys.argv[2], False), (sys.argv[1], True)]
+for src, debug in jobs:
     m = load_safetensors_model(src).eval()
     L = int(m.segment * m.samplerate)
     mix = torch.randn(1, m.audio_channels, L) * 0.1
     mag = m._magnitude(m._spec(mix))
     buf = io.BytesIO()
     with torch.no_grad():
-        torch.onnx.export(Core(m).eval(), (mag, mix), buf, input_names=["mag", "mix"], output_names=["spec", "wave"],
+        outs = ["spec", "wave"] + (debug_names(m) if debug else [])
+        torch.onnx.export(Core(m, debug).eval(), (mag, mix), buf, input_names=["mag", "mix"], output_names=outs,
                           opset_version=17, dynamo=False, do_constant_folding=False)
     g = onnx.load_from_string(buf.getvalue())
     names = {i.name for i in g.graph.initializer}
     keys = {"m." + k for k in m.state_dict().keys()}
     assert names <= keys, sorted(names - keys)[:5]
     del g.graph.initializer[:]
-    out = f"{sys.argv[3]}/htdemucs-{len(m.sources)}.onnx.z"
+    out = f"{sys.argv[3]}/htdemucs-{len(m.sources)}{'-debug' if debug else ''}.onnx.z"
     data = zlib.compress(g.SerializeToString(), 9)
     open(out, "wb").write(data)
-    print(out, len(data), "bytes;", len(names), "weights; input", list(mag.shape), list(mix.shape))
+    print(out, len(data), "bytes;", outs[2:], len(names), "weights; input", list(mag.shape), list(mix.shape))

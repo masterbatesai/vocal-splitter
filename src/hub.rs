@@ -49,6 +49,11 @@ struct BagSpec {
     weights: Option<Vec<Vec<f32>>>,
 }
 
+/// The sub-model signatures listed in `<dir>/<name>.yaml`.
+pub fn read_bag_models(dir: &Path, name: &str) -> Result<Vec<String>> {
+    Ok(read_bag_yaml(&dir.join(format!("{name}.yaml")))?.models)
+}
+
 fn read_bag_yaml(path: &Path) -> Result<BagSpec> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let v: serde_yaml::Value = serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -82,10 +87,8 @@ pub fn load_safetensors_model(path: &Path, device: &Device) -> Result<HTDemucs> 
     load_safetensors_model_with(path, device, Backend::Builtin, &mut |_| {}).map(|(m, _)| m)
 }
 
-/// Load one sub-model with the requested engine. `Auto` tries the graphics
-/// card, then ONNX Runtime on the processor, then the built-in engine, and
-/// reports why it skipped one through `note`. Returns the engine used.
-pub fn load_safetensors_model_with(path: &Path, device: &Device, backend: Backend, note: &mut dyn FnMut(String)) -> Result<(HTDemucs, Backend)> {
+/// Read a model's hyper-parameters and weights (by state-dict name).
+pub fn load_weights(path: &Path) -> Result<(HtConfig, HashMap<String, Tensor>)> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let (_, meta) = safetensors::SafeTensors::read_metadata(&bytes)
         .map_err(|e| anyhow!("{}: bad safetensors header: {e}", path.display()))?;
@@ -102,6 +105,11 @@ pub fn load_safetensors_model_with(path: &Path, device: &Device, backend: Backen
     if let Some(structure) = md.get("structure") {
         tensors = remap_structure(tensors, structure)?;
     }
+    Ok((cfg, tensors))
+}
+
+pub fn load_safetensors_model_with(path: &Path, device: &Device, backend: Backend, note: &mut dyn FnMut(String)) -> Result<(HTDemucs, Backend)> {
+    let (cfg, tensors) = load_weights(path)?;
     let tries: &[Backend] = match backend {
         Backend::Auto => &[Backend::Gpu, Backend::Cpu],
         Backend::Gpu => &[Backend::Gpu],

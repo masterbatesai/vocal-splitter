@@ -178,6 +178,27 @@ impl HTDemucs {
         Ok(Self { spectro, cfg, net: None, onnx: Some(core), device: device.clone() })
     }
 
+    /// The raw inputs of the network for one piece of `training_length()`
+    /// samples, as the ONNX graph takes them: (mag, its shape, mix, its shape).
+    pub fn network_inputs(&self, mix: &[Vec<f32>]) -> (Vec<f32>, [usize; 4], Vec<f32>, [usize; 3]) {
+        let ch = self.cfg.audio_channels;
+        let train = self.training_length();
+        let mut mag = Vec::new();
+        let (mut nbins, mut frames) = (0, 0);
+        let mut tv = Vec::with_capacity(ch * train);
+        for c in mix.iter() {
+            let mut c = c.clone();
+            c.resize(train, 0.0);
+            let (z, nb, le) = self.spectro.spec(&c);
+            nbins = nb;
+            frames = le;
+            mag.extend(z.iter().map(|v| v.re));
+            mag.extend(z.iter().map(|v| v.im));
+            tv.extend_from_slice(&c);
+        }
+        (mag, [1, ch * 2, nbins, frames], tv, [1, ch, train])
+    }
+
     /// True if ONNX Runtime runs this model.
     pub fn uses_onnx(&self) -> bool {
         self.onnx.is_some()

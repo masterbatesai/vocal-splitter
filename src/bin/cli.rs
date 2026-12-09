@@ -182,8 +182,9 @@ fn run() -> Result<()> {
 /// `--bench`: time one forward pass of the "Fast" model with each engine.
 fn bench(args: &Args) -> Result<()> {
     let name = if args.model == "htdemucs_ft" { "htdemucs" } else { args.model.as_str() };
-    println!("Vocal Splitter {} engine test | model {name} | {} CPU threads", env!("CARGO_PKG_VERSION"),
+    println!("Vocal Splitter {} engine test | model {name} | {} processor threads", env!("CARGO_PKG_VERSION"),
              std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
+    print_graphics_cards();
     let dir = match &args.model_dir {
         Some(d) => d.clone(),
         None => {
@@ -223,6 +224,8 @@ fn bench(args: &Args) -> Result<()> {
     };
     let mut reference: Option<Vec<Vec<Vec<f32>>>> = None;
     let mut base_time = None;
+    let mut gpu_ok = false;
+    let mut gpu_started = false;
     for b in [Backend::Builtin, Backend::Cpu, Backend::Gpu] {
         print!("\n{:<32}", b.used_label());
         let _ = std::io::stdout().flush();
@@ -235,6 +238,9 @@ fn bench(args: &Args) -> Result<()> {
             }
         };
         let load = t.elapsed().as_secs_f64();
+        if b == Backend::Gpu {
+            gpu_started = true;
+        }
         let m = &bag.models[0];
         let mut times = Vec::new();
         let mut out = Vec::new();
@@ -265,12 +271,70 @@ fn bench(args: &Args) -> Result<()> {
                 sig += (*a as f64).powi(2);
                 err += (*a as f64 - *b as f64).powi(2);
             }
-            print!(" | same result: {:.0} dB", 10.0 * (sig / err.max(1e-30)).log10());
+            let db = 10.0 * (sig / err.max(1e-30)).log10();
+            print!(" | same result: {db:.0} dB");
+            if b == Backend::Gpu {
+                gpu_ok = db > 40.0;
+                if !gpu_ok {
+                    print!("  <-- WRONG RESULT");
+                }
+            }
         } else {
             reference = Some(out);
         }
         println!();
     }
     println!("\n(Higher dB = closer to the built-in result; above 40 dB is the same to the ear.)");
+
+    if gpu_started && !gpu_ok {
+        println!("\nThe graphics card gave a wrong result. Checking each stage of the model on it...");
+        let sig = {
+            let spec = hub::read_bag_models(&dir, name)?;
+            spec.into_iter().next().ok_or_else(|| anyhow::anyhow!("no model"))?
+        };
+        let (cfg, tensors) = hub::load_weights(&dir.join(format!("{sig}.safetensors")))?;
+        if cfg.sources.len() != 4 {
+            println!("(only possible with the 4-part models)");
+            return Ok(());
+        }
+        let m = hub::load_bag_from_dir(&dir, name, &candle_core::Device::Cpu)?;
+        let (mag, ms, mx, xs) = m.models[0].network_inputs(&mix);
+        drop(m);
+        match vocal_splitter::onnx::gpu_diagnose(&tensors, ms, mag, xs, mx) {
+            Ok(stages) => {
+                println!("{:<8} {:>12} {:>10} {:>12}", "stage", "match (dB)", "NaN/inf", "largest");
+                let mut first_bad = None;
+                for st in &stages {
+                    let bad = st.invalid > 0 || !(st.snr_db > 40.0);
+                    if bad && first_bad.is_none() {
+                        first_bad = Some(st.stage.clone());
+                    }
+                    println!("{:<8} {:>12.1} {:>10} {:>12.3e}{}", st.stage, st.snr_db, st.invalid, st.gpu_max, if bad { "  <--" } else { "" });
+                }
+                match first_bad {
+                    Some(s) => println!("\nFirst wrong stage: {s}"),
+                    None => println!("\nEvery stage matched this time."),
+                }
+            }
+            Err(e) => println!("check failed: {e:#}"),
+        }
+    }
     Ok(())
+}
+
+/// List the graphics cards Windows offers (the DirectML engine uses the fastest one).
+fn print_graphics_cards() {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
+    let mut seen = Vec::new();
+    for a in instance.enumerate_adapters(wgpu::Backends::PRIMARY) {
+        let i = a.get_info();
+        if i.device_type == wgpu::DeviceType::Cpu || seen.contains(&i.name) {
+            continue;
+        }
+        println!("Graphics: {} ({:?}, driver {})", i.name, i.device_type, i.driver_info);
+        seen.push(i.name);
+    }
+    if seen.is_empty() {
+        println!("Graphics: none found");
+    }
 }

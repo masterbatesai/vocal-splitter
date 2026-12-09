@@ -1029,7 +1029,7 @@ impl App {
                 ui.label("Logo font: Russo One by Jovanny Lemonad (SIL Open Font License)");
                 ui.label("Built with candle, ONNX Runtime + DirectML (Microsoft), egui, symphonia, rubato, cpal and LAME.");
                 ui.add_space(6.0);
-                let engine = match self.engine.try_lock().ok().and_then(|g| g.as_ref().map(|s| s.engine)) {
+                let engine = match self.engine.try_lock().ok().and_then(|g| g.as_ref().map(|s| s.engine_now())) {
                     Some(b) => format!("Separation runs on the {}.", b.used_label()),
                     None if vocal_splitter::onnx::available() => "ONNX Runtime found: separation can use the graphics card.".to_string(),
                     None => "ONNX Runtime not found: separation uses the built-in engine.".to_string(),

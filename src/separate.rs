@@ -51,7 +51,7 @@ pub struct Separator {
     pub requested: Backend,
     dir: PathBuf,
     /// Built-in engine copy, loaded if the ONNX Runtime engine fails mid-way.
-    fallback: OnceLock<Bag>,
+    fallback: OnceLock<(Bag, Backend)>,
 }
 
 impl Separator {
@@ -76,6 +76,11 @@ impl Separator {
         let (bag, engine) = hub::load_bag_with(&dir, name, &Device::Cpu, backend, note)
             .with_context(|| format!("loading model '{name}'"))?;
         Ok(Self { name: name.to_string(), bag, engine, requested: backend, dir, fallback: OnceLock::new() })
+    }
+
+    /// The engine separating now (after a fallback, the fallback's).
+    pub fn engine_now(&self) -> Backend {
+        self.fallback.get().map(|f| f.1).unwrap_or(self.engine)
     }
 
     pub fn sources(&self) -> &[String] {
@@ -154,19 +159,21 @@ impl Separator {
         // VS_FIXED_SHIFT: same time shift every run (for comparing engines).
         let fixed_shift = std::env::var("VS_FIXED_SHIFT").ok().and_then(|v| v.parse().ok());
         let aopts = ApplyOptions { shifts: opts.shifts, needed, fixed_shift, ..Default::default() };
-        let mut stems = match apply_bag(&self.bag, &norm, &aopts, progress) {
-            Err(e) if self.engine != Backend::Builtin && e.downcast_ref::<Cancelled>().is_none() => {
-                if self.fallback.get().is_none() {
-                    // Graphics card failed: try ONNX Runtime on the processor, then the built-in engine.
-                    let next = if self.engine == Backend::Gpu { Backend::Cpu } else { Backend::Builtin };
-                    let (bag, used) = hub::load_bag_with(&self.dir, &self.name, &Device::Cpu, next, &mut |_| {})
-                        .or_else(|_| hub::load_bag_with(&self.dir, &self.name, &Device::Cpu, Backend::Builtin, &mut |_| {}))?;
-                    log(&format!("The {} failed ({e:#}); trying again on the {}...", self.engine.used_label(), used.used_label()));
-                    let _ = self.fallback.set(bag);
-                }
-                apply_bag(self.fallback.get().unwrap(), &norm, &aopts, progress)?
+        let first = if self.fallback.get().is_some() { None } else { Some(apply_bag(&self.bag, &norm, &aopts, progress)) };
+        let mut stems = match first {
+            Some(Ok(st)) => st,
+            Some(Err(e)) if self.engine != Backend::Builtin && e.downcast_ref::<Cancelled>().is_none() => {
+                // Graphics card failed: try ONNX Runtime on the processor, then the built-in
+                // engine, and keep using that for the following songs.
+                let next = if self.engine == Backend::Gpu { Backend::Cpu } else { Backend::Builtin };
+                let (bag, used) = hub::load_bag_with(&self.dir, &self.name, &Device::Cpu, next, &mut |_| {})
+                    .or_else(|_| hub::load_bag_with(&self.dir, &self.name, &Device::Cpu, Backend::Builtin, &mut |_| {}))?;
+                log(&format!("The {} failed ({e:#}). Separating again on the {}...", self.engine.used_label(), used.used_label()));
+                let _ = self.fallback.set((bag, used));
+                apply_bag(&self.fallback.get().unwrap().0, &norm, &aopts, progress)?
             }
-            r => r?,
+            Some(Err(e)) => return Err(e),
+            None => apply_bag(&self.fallback.get().unwrap().0, &norm, &aopts, progress)?,
         };
         drop(norm);
         for st in stems.iter_mut() {

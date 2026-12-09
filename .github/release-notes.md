@@ -2,6 +2,11 @@
 
 **Download `VocalSplitter-…-windows-x64.zip` below, unzip it, and run `VocalSplitter.exe`.** Keep the `.dll` files next to it. It needs 64-bit Windows 10 or 11.
 
+### New in 1.3.0-beta.2
+- **Fixed: silent songs on Auto.** If the graphics card gives a broken or silent result, the app now notices, separates that song again on the processor, and stays on the processor for the rest of the batch. The log says when this happens.
+- **Smoother while separating:** the processor engine leaves one core free and no longer keeps every core busy while waiting, so the player and the window stay responsive.
+- **`engine-test.bat`** now lists your graphics card, flags a wrong result, and checks each stage of the model on the graphics card to find where it goes wrong. Please share what it prints.
+
 ### New in 1.3.0-beta.1: faster separation
 - Separation can now run on **ONNX Runtime**, on the graphics card (DirectML) or on the processor. On the processor it was **about 2× faster** than the built-in engine in our tests (a 3:46 song: 3:25 instead of 6:29 on 2 cores), with the same result.
 - New **Run On** setting: **Auto** (graphics card if it works, otherwise the processor), **Graphics card**, **Processor**, or **Processor (built-in)**. The log says which one ran. If the graphics card fails on a song, the app finishes it on the processor.

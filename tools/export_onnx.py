@@ -45,9 +45,10 @@ torch.nn.MultiheadAttention.forward = chunked_mha
 
 
 class Core(torch.nn.Module):
-    def __init__(self, m):
+    def __init__(self, m, debug=False):
         super().__init__()
         self.m = m
+        self.debug = debug  # also output the activations after each stage
 
     def forward(self, mag, mix):
         m = self.m
@@ -60,6 +61,7 @@ class Core(torch.nn.Module):
         meant = xt.mean(dim=(1, 2), keepdim=True)
         stdt = xt.std(dim=(1, 2), keepdim=True)
         xt = (xt - meant) / (1e-5 + stdt)
+        dbg = []
         saved, saved_t, lengths, lengths_t = [], [], [], []
         for idx, encode in enumerate(m.encoder):
             lengths.append(x.shape[-1])
@@ -78,6 +80,7 @@ class Core(torch.nn.Module):
                 emb = m.freq_emb(frs).t()[None, :, :, None].expand_as(x)
                 x = x + m.freq_emb_scale * emb
             saved.append(x)
+            dbg += [x, xt]
         if m.crosstransformer:
             if m.bottom_channels:
                 b, c, f, t = x.shape
@@ -86,6 +89,7 @@ class Core(torch.nn.Module):
                 x = x.reshape(b, -1, f, t)
                 xt = m.channel_upsampler_t(xt)
             x, xt = m.crosstransformer(x, xt)
+            dbg += [x, xt]
             if m.bottom_channels:
                 b, c, f, t = x.shape
                 x = x.reshape(b, c, f * t)
@@ -105,10 +109,19 @@ class Core(torch.nn.Module):
                 else:
                     skip = saved_t.pop(-1)
                     xt, _ = tdec(xt, skip, length_t)
+            dbg += [x, xt]
         S = len(m.sources)
         x = x.view(B, S, -1, Fq, T) * std[:, None] + mean[:, None]
         xt = xt.view(B, S, -1, mix.shape[-1]) * stdt[:, None] + meant[:, None]
+        if self.debug:
+            return (x, xt, *dbg)
         return x, xt
+
+
+def debug_names(m):
+    d = len(m.encoder)
+    return ([f"{b}{i}" for i in range(d) for b in ("enc", "tenc")] + ["tr", "tr_t"]
+            + [f"{b}{i}" for i in range(d) for b in ("dec", "tdec")])
 
 
 def main():

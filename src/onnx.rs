@@ -116,6 +116,21 @@ fn template(sources: usize) -> Result<Vec<u8>> {
         6 => include_bytes!("../assets/htdemucs-6.onnx.z"),
         n => bail!("no ONNX graph for a model with {n} sources"),
     };
+    unzip(z)
+}
+
+/// The 4-source graph with the activations after every stage as extra outputs.
+fn debug_template() -> Result<Vec<u8>> {
+    unzip(include_bytes!("../assets/htdemucs-4-debug.onnx.z"))
+}
+
+/// Output names of the debug graph, after "spec" and "wave".
+pub const DEBUG_STAGES: [&str; 18] = [
+    "enc0", "tenc0", "enc1", "tenc1", "enc2", "tenc2", "enc3", "tenc3", "tr", "tr_t",
+    "dec0", "tdec0", "dec1", "tdec1", "dec2", "tdec2", "dec3", "tdec3",
+];
+
+fn unzip(z: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     flate2::read::ZlibDecoder::new(z).read_to_end(&mut out)?;
     Ok(out)
@@ -181,8 +196,11 @@ pub struct Core {
 static LIVE: Mutex<Option<Arc<Mutex<Option<Session>>>>> = Mutex::new(None);
 
 fn build_session(sources: usize, tensors: &HashMap<String, Tensor>, gpu: bool) -> Result<Session> {
+    build_session_from(template(sources)?, tensors, gpu)
+}
+
+fn build_session_from(mut bytes: Vec<u8>, tensors: &HashMap<String, Tensor>, gpu: bool) -> Result<Session> {
     let env = environment()?;
-    let mut bytes = template(sources)?;
     let mut keys: Vec<&String> = tensors.keys().collect();
     keys.sort();
     for k in keys {
@@ -192,6 +210,10 @@ fn build_session(sources: usize, tensors: &HashMap<String, Tensor>, gpu: bool) -
     b = b.with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3).map_err(|e| anyhow!("{e}"))?;
     // Planning all buffers up front doubles the peak memory; DirectML also requires it off.
     b = b.with_memory_pattern(false).map_err(|e| anyhow!("{e}"))?;
+    // Don't busy-wait between work items: that keeps every core at 100% and
+    // makes the rest of the PC (and the app's player) stutter.
+    b = b.with_intra_op_spinning(false).map_err(|e| anyhow!("{e}"))?;
+    b = b.with_inter_op_spinning(false).map_err(|e| anyhow!("{e}"))?;
     if gpu {
         b = b.with_parallel_execution(false).map_err(|e| anyhow!("{e}"))?;
         b = b
@@ -201,10 +223,32 @@ fn build_session(sources: usize, tensors: &HashMap<String, Tensor>, gpu: bool) -
                 .error_on_failure()])
             .map_err(|e| anyhow!("graphics card: {e}"))?;
     } else {
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        b = b.with_intra_threads(threads).map_err(|e| anyhow!("{e}"))?;
+        b = b.with_intra_threads(cpu_threads()).map_err(|e| anyhow!("{e}"))?;
     }
     b.commit_from_memory(&bytes).map_err(|e| anyhow!("{e}"))
+}
+
+/// Threads for the processor engine: all but one on 4+ thread CPUs, so the
+/// window and the music player stay smooth.
+pub fn cpu_threads() -> usize {
+    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    if n >= 4 { n - 1 } else { n }
+}
+
+fn peak(v: &[f32]) -> f32 {
+    v.iter().fold(0f32, |m, x| m.max(x.abs()))
+}
+
+/// Error unless the outputs are finite numbers, and not (near) silent when the
+/// input isn't. `input_peak`: largest input value.
+fn check_output(what: &str, out: &[f32], input_peak: f32) -> Result<()> {
+    if let Some(i) = out.iter().position(|v| !v.is_finite()) {
+        bail!("{what} returned an invalid result ({} at position {i})", out[i]);
+    }
+    if input_peak > 1e-3 && peak(out) < input_peak * 1e-5 {
+        bail!("{what} returned silence");
+    }
+    Ok(())
 }
 
 /// Prepare the ONNX Runtime engine for a model. The session is built right
@@ -239,6 +283,7 @@ impl Core {
     pub fn run(&self, mag: Vec<f32>, mix: Vec<f32>) -> Result<(Vec<f32>, Vec<f32>)> {
         use ort::value::Tensor as OTensor;
         self.activate()?;
+        let (mag_peak, mix_peak) = (peak(&mag), peak(&mix));
         let m = OTensor::from_array((self.mag_shape.map(|d| d as i64).to_vec(), mag))?;
         let x = OTensor::from_array((self.mix_shape.map(|d| d as i64).to_vec(), mix))?;
         let mut opts = ort::session::RunOptions::new()?;
@@ -251,8 +296,59 @@ impl Core {
         let out = s.run_with_options(ort::inputs!["mag" => m, "mix" => x], &opts)?;
         let (_, spec) = out["spec"].try_extract_tensor::<f32>()?;
         let (_, wave) = out["wave"].try_extract_tensor::<f32>()?;
+        let what = if self.gpu { "the graphics card" } else { "ONNX Runtime" };
+        check_output(what, spec, mag_peak)?;
+        check_output(what, wave, mix_peak)?;
         Ok((spec.to_vec(), wave.to_vec()))
     }
+}
+
+/// One stage of [`gpu_diagnose`]: how close the graphics card's activations are
+/// to the processor's (dB, higher is closer), and whether they hold NaN/inf.
+pub struct StageCheck {
+    pub stage: String,
+    pub snr_db: f64,
+    pub invalid: usize,
+    pub gpu_max: f32,
+}
+
+/// Run the debug graph of a 4-source model on the processor and on the
+/// graphics card, and compare every stage. Finds where the graphics card goes wrong.
+pub fn gpu_diagnose(tensors: &HashMap<String, Tensor>, mag_shape: [usize; 4], mag: Vec<f32>, mix_shape: [usize; 3], mix: Vec<f32>) -> Result<Vec<StageCheck>> {
+    use ort::value::Tensor as OTensor;
+    let mut names = vec!["spec", "wave"];
+    names.extend(DEBUG_STAGES);
+    let mut results: Vec<Vec<Vec<f32>>> = Vec::new();
+    for gpu in [false, true] {
+        let mut s = build_session_from(debug_template()?, tensors, gpu)?;
+        let m = OTensor::from_array((mag_shape.map(|d| d as i64).to_vec(), mag.clone()))?;
+        let x = OTensor::from_array((mix_shape.map(|d| d as i64).to_vec(), mix.clone()))?;
+        let out = s.run(ort::inputs!["mag" => m, "mix" => x])?;
+        let mut v = Vec::new();
+        for n in &names {
+            v.push(out[*n].try_extract_tensor::<f32>()?.1.to_vec());
+        }
+        results.push(v);
+    }
+    let mut order: Vec<usize> = (2..names.len()).collect();
+    order.extend([0, 1]);
+    Ok(order
+        .into_iter()
+        .map(|i| {
+            let (c, g) = (&results[0][i], &results[1][i]);
+            let invalid = g.iter().filter(|v| !v.is_finite()).count();
+            let (mut sig, mut err) = (0f64, 0f64);
+            for (a, b) in c.iter().zip(g) {
+                if b.is_finite() {
+                    sig += (*a as f64).powi(2);
+                    err += (*a as f64 - *b as f64).powi(2);
+                }
+            }
+            let snr_db = if invalid > 0 { f64::NAN } else { 10.0 * (sig / err.max(1e-30)).log10() };
+            let gpu_max = g.iter().filter(|v| v.is_finite()).fold(0f32, |m, v| m.max(v.abs()));
+            StageCheck { stage: names[i].to_string(), snr_db, invalid, gpu_max }
+        })
+        .collect())
 }
 
 impl Drop for Core {
