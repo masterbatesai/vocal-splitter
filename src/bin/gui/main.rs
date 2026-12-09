@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32};
 
+mod taskbar;
 mod theme;
 use serde::{Deserialize, Serialize};
 use vocal_splitter::apply::Cancelled;
@@ -210,6 +211,9 @@ struct App {
     status: String,
     progress: f32,
     progress_text: String,
+    taskbar: taskbar::Taskbar,
+    /// Progress shown in the title and on the taskbar (None: idle).
+    shown_progress: Option<Option<u32>>,
     log: Vec<String>,
     engine: Arc<Mutex<Option<Separator>>>,
     lyrics_engine: Arc<Mutex<Option<Transcriber>>>,
@@ -249,6 +253,8 @@ impl App {
             status: "Add some songs to get started.".into(),
             progress: 0.0,
             progress_text: String::new(),
+            taskbar: Default::default(),
+            shown_progress: None,
             log: vec![format!(
                 "{APP_NAME} {} - {} processor threads.",
                 env!("CARGO_PKG_VERSION"),
@@ -524,6 +530,22 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Percentage in the window title (also in the taskbar preview) and a
+    /// progress bar on the taskbar button, while working.
+    fn show_progress_outside(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let now = self.busy.then(|| (self.progress.clamp(0.0, 1.0) * 100.0).floor() as u32);
+        if self.shown_progress == Some(now) {
+            return;
+        }
+        self.shown_progress = Some(now);
+        let title = match now {
+            Some(p) => format!("{p}% - {APP_NAME}"),
+            None => APP_NAME.to_string(),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        self.taskbar.set(frame, now);
     }
 
     // ---------------------------------------------------------------- listening
@@ -1136,8 +1158,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll();
+        self.show_progress_outside(ctx, frame);
 
         // On small screens (a 768p laptop), shrink the window to fit above the taskbar.
         if !self.fitted {

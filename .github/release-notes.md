@@ -2,6 +2,10 @@
 
 **Download `VocalSplitter-…-windows-x64.zip` below, unzip it, and run `VocalSplitter.exe`.** Keep the `.dll` files next to it. It needs 64-bit Windows 10 or 11.
 
+### New in 1.3.0-beta.3
+- **Progress outside the window:** the taskbar button fills with a progress bar while separating or writing out lyrics, and the window title shows the percentage (so it's also in the taskbar preview).
+- **Fixed: "ə" in the log** looked too big and bold. Letters the log font lacks now come from a regular-weight font.
+
 ### New in 1.3.0-beta.2
 - **Fixed: silent songs on Auto.** If the graphics card gives a broken or silent result, the app now notices, separates that song again on the processor, and stays on the processor for the rest of the batch. The log says when this happens.
 - **Smoother while separating:** the processor engine leaves one core free and no longer keeps every core busy while waiting, so the player and the window stay responsive.

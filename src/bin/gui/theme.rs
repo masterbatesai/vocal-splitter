@@ -18,40 +18,41 @@ pub const WARN: Color32 = Color32::from_rgb(0xe8, 0x8a, 0x7a);
 /// Fonts: Tahoma Bold (like old Windows tools) when it's installed, else egui's default.
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let candidates: &[(&str, FontFamily)] = &[
-        ("C:\\Windows\\Fonts\\tahomabd.ttf", FontFamily::Proportional),
-        ("C:\\Windows\\Fonts\\verdanab.ttf", FontFamily::Proportional),
-        ("C:\\Windows\\Fonts\\arialbd.ttf", FontFamily::Proportional),
-        ("/System/Library/Fonts/Supplemental/Tahoma Bold.ttf", FontFamily::Proportional),
-        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", FontFamily::Proportional),
-        ("C:\\Windows\\Fonts\\lucon.ttf", FontFamily::Monospace),
-        ("C:\\Windows\\Fonts\\consola.ttf", FontFamily::Monospace),
+    let proportional = [
+        "C:\\Windows\\Fonts\\tahomabd.ttf",
+        "C:\\Windows\\Fonts\\verdanab.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "/System/Library/Fonts/Supplemental/Tahoma Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ];
-    let mut have_prop = false;
-    let mut have_mono = false;
-    let mut prop_name = None;
-    for (path, family) in candidates {
-        let taken = match family {
-            FontFamily::Proportional => &mut have_prop,
-            _ => &mut have_mono,
-        };
-        if *taken {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(path) {
-            let name = format!("sys-{path}");
-            fonts.font_data.insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
-            fonts.families.entry(family.clone()).or_default().insert(0, name.clone());
-            if *family == FontFamily::Proportional {
-                prop_name = Some(name);
-            }
-            *taken = true;
-        }
+    // The log's font, then regular-weight fonts for letters it lacks (Lucida
+    // Console has no Azerbaijani "ə"): taking them from the bold font above made
+    // them look too big and heavy.
+    let monospace = [
+        "C:\\Windows\\Fonts\\lucon.ttf",
+        "C:\\Windows\\Fonts\\consola.ttf",
+        "C:\\Windows\\Fonts\\CascadiaMono.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ];
+    let add = |fonts: &mut FontDefinitions, path: &str| -> Option<String> {
+        let bytes = std::fs::read(path).ok()?;
+        let name = format!("sys-{path}");
+        fonts.font_data.insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        Some(name)
+    };
+    let prop_name = proportional.iter().find_map(|p| add(&mut fonts, p));
+    if let Some(name) = &prop_name {
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, name.clone());
     }
-    // Letters the monospace fonts lack (for example the Azerbaijani "ə" in song
-    // names and lyrics) come from the system's proportional font instead.
+    let mono: Vec<String> = monospace.iter().filter_map(|p| add(&mut fonts, p)).collect();
+    let fam = fonts.families.entry(FontFamily::Monospace).or_default();
+    for (i, name) in mono.into_iter().enumerate() {
+        fam.insert(i, name);
+    }
+    // Last resort for anything still missing.
     if let Some(name) = prop_name {
-        fonts.families.entry(FontFamily::Monospace).or_default().push(name);
+        fam.push(name);
     }
     ctx.set_fonts(fonts);
 }
