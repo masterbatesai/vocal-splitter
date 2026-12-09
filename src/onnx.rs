@@ -184,7 +184,7 @@ fn initializer(name: &str, t: &Tensor) -> Result<Vec<u8>> {
 pub struct Core {
     slot: Arc<Mutex<Option<Session>>>,
     sources: usize,
-    gpu: bool,
+    dev: Dev,
     /// Weights by state-dict name (as loaded, usually f16), to (re)build the session.
     tensors: HashMap<String, Tensor>,
     /// Input shapes the graph was exported with.
@@ -197,17 +197,77 @@ static LIVE: Mutex<Option<Arc<Mutex<Option<Session>>>>> = Mutex::new(None);
 
 use ort::session::builder::GraphOptimizationLevel as Level;
 
-fn build_session(sources: usize, tensors: &HashMap<String, Tensor>, gpu: bool) -> Result<Session> {
-    build_session_from(template(sources)?, tensors, gpu, Level::Level3)
+/// Where a session runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dev {
+    Cpu,
+    Gpu(DmlSetup),
 }
 
-fn build_session_from(mut bytes: Vec<u8>, tensors: &HashMap<String, Tensor>, gpu: bool, level: Level) -> Result<Session> {
+/// DirectML settings. Some drivers compute some layers wrongly with the
+/// defaults (an RTX 3060 Ti did), so the app tries these in turn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmlSetup {
+    /// Use the driver's own fast routines ("metacommands").
+    pub metacommands: bool,
+    /// Let DirectML fuse layers into one compiled graph.
+    pub fusion: bool,
+    /// ONNX Runtime graph optimisations.
+    pub optimize: bool,
+}
+
+/// The settings tried, in order, with short names for the engine test.
+pub const DML_SETUPS: [(&str, DmlSetup); 5] = [
+    ("default", DmlSetup { metacommands: true, fusion: true, optimize: true }),
+    ("no-mc", DmlSetup { metacommands: false, fusion: true, optimize: true }),
+    ("no-fuse", DmlSetup { metacommands: true, fusion: false, optimize: true }),
+    ("no-both", DmlSetup { metacommands: false, fusion: false, optimize: true }),
+    ("no-mc,off", DmlSetup { metacommands: false, fusion: true, optimize: false }),
+];
+
+pub fn setup_name(setup: DmlSetup) -> &'static str {
+    DML_SETUPS.iter().find(|(_, d)| *d == setup).map(|(n, _)| *n).unwrap_or("custom")
+}
+
+fn build_session(sources: usize, tensors: &HashMap<String, Tensor>, dev: Dev) -> Result<Session> {
+    build_session_from(template(sources)?, tensors, dev)
+}
+
+/// Register DirectML through ONNX Runtime's generic call, which takes
+/// provider options (the crate's wrapper has no way to turn metacommands off).
+fn append_dml_without_metacommands(b: &mut ort::session::builder::SessionBuilder) -> Result<()> {
+    use ort::AsPointer;
+    use std::ffi::{CStr, CString};
+    let api = ort::api();
+    let try_keys = |pairs: &[(&str, &str)], b: &mut ort::session::builder::SessionBuilder| -> std::result::Result<(), String> {
+        let keys: Vec<CString> = pairs.iter().map(|(k, _)| CString::new(*k).unwrap()).collect();
+        let vals: Vec<CString> = pairs.iter().map(|(_, v)| CString::new(*v).unwrap()).collect();
+        let kp: Vec<*const std::ffi::c_char> = keys.iter().map(|k| k.as_ptr()).collect();
+        let vp: Vec<*const std::ffi::c_char> = vals.iter().map(|v| v.as_ptr()).collect();
+        let st = unsafe { (api.SessionOptionsAppendExecutionProvider)(b.ptr_mut(), c"DML".as_ptr(), kp.as_ptr(), vp.as_ptr(), kp.len()) };
+        if st.0.is_null() {
+            return Ok(());
+        }
+        let msg = unsafe { CStr::from_ptr((api.GetErrorMessage)(st.0)).to_string_lossy().into_owned() };
+        unsafe { (api.ReleaseStatus)(st.0) };
+        Err(msg)
+    };
+    try_keys(&[("performance_preference", "high_performance"), ("device_filter", "gpu"), ("disable_metacommands", "true")], b)
+        .or_else(|_| try_keys(&[("disable_metacommands", "true")], b))
+        .map_err(|e| anyhow!("graphics card: {e}"))
+}
+
+fn build_session_from(mut bytes: Vec<u8>, tensors: &HashMap<String, Tensor>, dev: Dev) -> Result<Session> {
     let env = environment()?;
     let mut keys: Vec<&String> = tensors.keys().collect();
     keys.sort();
     for k in keys {
         bytes.extend(initializer(&format!("m.{k}"), &tensors[k])?);
     }
+    let level = match dev {
+        Dev::Gpu(d) if !d.optimize => Level::Disable,
+        _ => Level::Level3,
+    };
     let mut b = Session::builder(env)?;
     b = b.with_optimization_level(level).map_err(|e| anyhow!("{e}"))?;
     // Planning all buffers up front doubles the peak memory; DirectML also requires it off.
@@ -216,16 +276,26 @@ fn build_session_from(mut bytes: Vec<u8>, tensors: &HashMap<String, Tensor>, gpu
     // makes the rest of the PC (and the app's player) stutter.
     b = b.with_intra_op_spinning(false).map_err(|e| anyhow!("{e}"))?;
     b = b.with_inter_op_spinning(false).map_err(|e| anyhow!("{e}"))?;
-    if gpu {
-        b = b.with_parallel_execution(false).map_err(|e| anyhow!("{e}"))?;
-        b = b
-            .with_execution_providers([ort::ep::DirectML::default()
-                .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
-                .build()
-                .error_on_failure()])
-            .map_err(|e| anyhow!("graphics card: {e}"))?;
-    } else {
-        b = b.with_intra_threads(cpu_threads()).map_err(|e| anyhow!("{e}"))?;
+    match dev {
+        Dev::Gpu(d) => {
+            b = b.with_parallel_execution(false).map_err(|e| anyhow!("{e}"))?;
+            if !d.fusion {
+                b = b.with_config_entry("ep.dml.disable_graph_fusion", "1").map_err(|e| anyhow!("{e}"))?;
+            }
+            if d.metacommands {
+                b = b
+                    .with_execution_providers([ort::ep::DirectML::default()
+                        .with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)
+                        .build()
+                        .error_on_failure()])
+                    .map_err(|e| anyhow!("graphics card: {e}"))?;
+            } else {
+                append_dml_without_metacommands(&mut b)?;
+            }
+        }
+        Dev::Cpu => {
+            b = b.with_intra_threads(cpu_threads()).map_err(|e| anyhow!("{e}"))?;
+        }
     }
     b.commit_from_memory(&bytes).map_err(|e| anyhow!("{e}"))
 }
@@ -253,30 +323,74 @@ fn check_output(what: &str, out: &[f32], input_peak: f32) -> Result<()> {
     Ok(())
 }
 
-/// Set by `--bench`, which measures the graphics card even when it is wrong.
-pub static SKIP_GPU_SELF_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The DirectML settings that passed the self-test (or why none did), found
+/// once per run of the app.
+static GPU_CHOICE: Mutex<Option<std::result::Result<DmlSetup, String>>> = Mutex::new(None);
 
-/// Result of the graphics-card self-test, done once per run of the app.
-static GPU_SELF_TEST: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+/// The DirectML settings in use, if the graphics card passed the self-test.
+pub fn gpu_setup() -> Option<DmlSetup> {
+    GPU_CHOICE.lock().ok()?.as_ref()?.as_ref().ok().copied()
+}
 
 /// Prepare the ONNX Runtime engine for a model. The session is built right
-/// away (so a failure shows up now), and becomes the live one. On the graphics
-/// card, the first model is also checked against the processor.
+/// away (so a failure shows up now), and becomes the live one. The first time
+/// the graphics card is used, it is checked against the processor on a test
+/// piece, trying each of [`DML_SETUPS`] until one gives the right result.
 pub fn build(sources: usize, tensors: HashMap<String, Tensor>, mag_shape: [usize; 4], mix_shape: [usize; 3], gpu: bool) -> Result<Core> {
-    if gpu {
-        if let Some(Err(e)) = GPU_SELF_TEST.get() {
-            bail!("the graphics card failed the self-test: {e}");
+    if !gpu {
+        let core = Core { slot: Arc::new(Mutex::new(None)), sources, dev: Dev::Cpu, tensors, mag_shape, mix_shape };
+        core.activate()?;
+        return Ok(core);
+    }
+    let mut choice = GPU_CHOICE.lock().map_err(|_| anyhow!("engine poisoned"))?;
+    match choice.clone() {
+        Some(Ok(setup)) => {
+            let core = Core { slot: Arc::new(Mutex::new(None)), sources, dev: Dev::Gpu(setup), tensors, mag_shape, mix_shape };
+            core.activate()?;
+            Ok(core)
+        }
+        Some(Err(e)) => bail!("{e}"),
+        None => {
+            let (core, result) = choose_gpu_setup(sources, tensors, mag_shape, mix_shape);
+            *choice = Some(result.clone());
+            result.map_err(|e| anyhow!("{e}"))?;
+            Ok(core.expect("a core for the chosen setup"))
         }
     }
-    let core = Core { slot: Arc::new(Mutex::new(None)), sources, gpu, tensors, mag_shape, mix_shape };
-    core.activate()?;
-    if gpu && !SKIP_GPU_SELF_TEST.load(std::sync::atomic::Ordering::Relaxed) {
-        GPU_SELF_TEST
-            .get_or_init(|| self_test(&core).map_err(|e| format!("{e:#}")))
-            .clone()
-            .map_err(|e| anyhow!("the graphics card failed the self-test: {e}"))?;
+}
+
+/// Try each DirectML setup against the processor's result on a test piece.
+fn choose_gpu_setup(sources: usize, tensors: HashMap<String, Tensor>, mag_shape: [usize; 4], mix_shape: [usize; 3]) -> (Option<Core>, std::result::Result<DmlSetup, String>) {
+    let mag = test_signal(mag_shape.iter().product(), 1);
+    let mix = test_signal(mix_shape.iter().product(), 2);
+    let reference = build_session(sources, &tensors, Dev::Cpu)
+        .and_then(|mut s| run_session(&mut s, mag_shape, mag.clone(), mix_shape, mix.clone(), None));
+    let (cs, cw) = match reference {
+        Ok(r) => r,
+        Err(e) => return (None, Err(format!("the processor engine failed: {e:#}"))),
+    };
+    let mut tried = Vec::new();
+    for (name, setup) in DML_SETUPS {
+        let core = Core { slot: Arc::new(Mutex::new(None)), sources, dev: Dev::Gpu(setup), tensors: tensors.clone(), mag_shape, mix_shape };
+        let res = core.activate().and_then(|_| core.run(mag.clone(), mix.clone()));
+        match res {
+            Ok((gs, gw)) => {
+                let db = match_db(&cs, &gs).min(match_db(&cw, &gw));
+                if db > 40.0 {
+                    return (Some(core), Ok(setup));
+                }
+                tried.push(format!("{name}: {db:.0} dB"));
+            }
+            Err(e) => {
+                // The first failure to start at all means no usable graphics card.
+                if tried.is_empty() {
+                    return (None, Err(format!("{e:#}")));
+                }
+                tried.push(format!("{name}: {e:#}"));
+            }
+        }
     }
-    Ok(core)
+    (None, Err(format!("the graphics card failed the self-test with every setting ({})", tried.join(", "))))
 }
 
 /// Deterministic test input in the range of normalised audio.
@@ -301,21 +415,6 @@ pub fn match_db(reference: &[f32], other: &[f32]) -> f64 {
         return f64::NAN;
     }
     10.0 * (sig / err.max(1e-30)).log10()
-}
-
-/// Run one test piece on the graphics card and on the processor and compare.
-fn self_test(core: &Core) -> Result<()> {
-    let mag = test_signal(core.mag_shape.iter().product(), 1);
-    let mix = test_signal(core.mix_shape.iter().product(), 2);
-    let (gs, gw) = core.run(mag.clone(), mix.clone())?;
-    let mut cpu = build_session(core.sources, &core.tensors, false)?;
-    let (cs, cw) = run_session(&mut cpu, core.mag_shape, mag, core.mix_shape, mix, None)?;
-    drop(cpu);
-    let db = match_db(&cs, &gs).min(match_db(&cw, &gw));
-    if !(db > 40.0) {
-        bail!("its result differs from the processor's ({db:.0} dB)");
-    }
-    Ok(())
 }
 
 fn run_session(s: &mut Session, mag_shape: [usize; 4], mag: Vec<f32>, mix_shape: [usize; 3], mix: Vec<f32>, opts: Option<&ort::session::RunOptions>) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -345,7 +444,7 @@ impl Core {
         }
         let mut slot = self.slot.lock().map_err(|_| anyhow!("engine poisoned"))?;
         if slot.is_none() {
-            *slot = Some(build_session(self.sources, &self.tensors, self.gpu)?);
+            *slot = Some(build_session(self.sources, &self.tensors, self.dev)?);
         }
         *live = Some(self.slot.clone());
         Ok(())
@@ -357,14 +456,14 @@ impl Core {
         self.activate()?;
         let (mag_peak, mix_peak) = (peak(&mag), peak(&mix));
         let mut opts = ort::session::RunOptions::new()?;
-        if !self.gpu {
+        if self.dev == Dev::Cpu {
             // Give the working memory back after each piece.
             opts.set("memory.enable_memory_arena_shrinkage", "cpu:0")?;
         }
         let mut slot = self.slot.lock().map_err(|_| anyhow!("engine poisoned"))?;
         let s = slot.as_mut().ok_or_else(|| anyhow!("engine was unloaded"))?;
         let (spec, wave) = run_session(s, self.mag_shape, mag, self.mix_shape, mix, Some(&opts))?;
-        let what = if self.gpu { "the graphics card" } else { "ONNX Runtime" };
+        let what = if self.dev == Dev::Cpu { "ONNX Runtime" } else { "the graphics card" };
         check_output(what, &spec, mag_peak)?;
         check_output(what, &wave, mix_peak)?;
         Ok((spec, wave))
@@ -372,47 +471,67 @@ impl Core {
 }
 
 /// One stage of [`gpu_diagnose`]: how close the graphics card's activations are
-/// to the processor's (dB, higher is closer) at each ONNX Runtime optimisation
-/// level, and the number of NaN/inf values at the default level.
+/// to the processor's (dB, higher is closer) with each of [`DML_SETUPS`]
+/// (NaN if that setup could not run).
 pub struct StageCheck {
     pub stage: String,
     pub snr_db: Vec<f64>,
-    pub invalid: usize,
 }
 
-/// Names of the optimisation levels [`gpu_diagnose`] tries (the app uses the last).
-pub const DIAG_LEVELS: [&str; 4] = ["off", "basic", "extended", "all"];
-
 /// Run the debug graph of a 4-source model on the processor and on the
-/// graphics card (at every optimisation level), and compare every stage.
-/// Finds where the graphics card goes wrong. Inputs are raw (not normalised).
-pub fn gpu_diagnose(tensors: &HashMap<String, Tensor>, mag_shape: [usize; 4], mag: Vec<f32>, mix_shape: [usize; 3], mix: Vec<f32>) -> Result<Vec<StageCheck>> {
+/// graphics card with every DirectML setup, and compare every stage. Also
+/// returns each setup's time for a second run (None if it failed).
+/// Inputs are raw (not normalised).
+pub fn gpu_diagnose(tensors: &HashMap<String, Tensor>, mag_shape: [usize; 4], mag: Vec<f32>, mix_shape: [usize; 3], mix: Vec<f32>) -> Result<(Vec<StageCheck>, Vec<std::result::Result<f64, String>>)> {
     use ort::value::Tensor as OTensor;
     let mut names = vec!["spec", "wave"];
     names.extend(DEBUG_STAGES);
     let mut reference: Vec<Vec<f32>> = Vec::new();
-    let mut checks: Vec<StageCheck> = names.iter().map(|n| StageCheck { stage: n.to_string(), snr_db: Vec::new(), invalid: 0 }).collect();
-    let runs = [(false, Level::Level3), (true, Level::Disable), (true, Level::Level1), (true, Level::Level2), (true, Level::Level3)];
-    for (gpu, level) in runs {
-        let mut s = build_session_from(debug_template()?, tensors, gpu, level)?;
-        let m = OTensor::from_array((mag_shape.map(|d| d as i64).to_vec(), mag.clone()))?;
-        let x = OTensor::from_array((mix_shape.map(|d| d as i64).to_vec(), mix.clone()))?;
-        let out = s.run(ort::inputs!["mag" => m, "mix" => x])?;
-        for (i, n) in names.iter().enumerate() {
-            let v = out[*n].try_extract_tensor::<f32>()?.1;
-            if !gpu {
-                reference.push(v.to_vec());
-            } else {
-                checks[i].snr_db.push(match_db(&reference[i], v));
-                checks[i].invalid = v.iter().filter(|x| !x.is_finite()).count();
+    let mut checks: Vec<StageCheck> = names.iter().map(|n| StageCheck { stage: n.to_string(), snr_db: Vec::new() }).collect();
+    let mut times = Vec::new();
+    let mut devs = vec![Dev::Cpu];
+    devs.extend(DML_SETUPS.iter().map(|(_, d)| Dev::Gpu(*d)));
+    for dev in devs {
+        let run = || -> Result<(Vec<Vec<f32>>, f64)> {
+            let mut s = build_session_from(debug_template()?, tensors, dev)?;
+            let mut outs = Vec::new();
+            let mut secs = 0.0;
+            for k in 0..2 {
+                let m = OTensor::from_array((mag_shape.map(|d| d as i64).to_vec(), mag.clone()))?;
+                let x = OTensor::from_array((mix_shape.map(|d| d as i64).to_vec(), mix.clone()))?;
+                let t = std::time::Instant::now();
+                let out = s.run(ort::inputs!["mag" => m, "mix" => x])?;
+                secs = t.elapsed().as_secs_f64();
+                if k == 1 {
+                    for n in &names {
+                        outs.push(out[*n].try_extract_tensor::<f32>()?.1.to_vec());
+                    }
+                }
+            }
+            Ok((outs, secs))
+        };
+        match (dev, run()) {
+            (Dev::Cpu, r) => reference = r?.0,
+            (_, Ok((outs, secs))) => {
+                for (c, o) in checks.iter_mut().zip(outs.iter().enumerate()) {
+                    c.snr_db.push(match_db(&reference[o.0], o.1));
+                }
+                times.push(Ok(secs));
+            }
+            (_, Err(e)) => {
+                for c in checks.iter_mut() {
+                    c.snr_db.push(f64::NAN);
+                }
+                times.push(Err(format!("{e:#}")));
             }
         }
     }
     // stages in order, then the final outputs
     let last: Vec<StageCheck> = checks.drain(..2).collect();
     checks.extend(last);
-    Ok(checks)
+    Ok((checks, times))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

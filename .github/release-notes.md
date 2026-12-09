@@ -2,6 +2,10 @@
 
 **Download `VocalSplitter-…-windows-x64.zip` below, unzip it, and run `VocalSplitter.exe`.** Keep the `.dll` files next to it. It needs 64-bit Windows 10 or 11.
 
+### New in 1.3.0-beta.5
+- **Graphics card, next attempt:** on the RTX 3060 Ti, DirectML computed some layers wrongly with its default settings. The first time the graphics card is used, the app now tries up to five DirectML settings (with and without NVIDIA's own fast routines, with and without layer fusing, with ONNX Runtime's optimisations off) and keeps the first one that matches the processor. If none does, it uses the processor. The log says which setting is in use.
+- **`engine-test.bat`** shows which setting was picked, and compares every step of the model and the speed for each setting.
+
 ### New in 1.3.0-beta.4
 - **Graphics card fix attempt:** on an NVIDIA RTX 3060 Ti the graphics card was 13x faster but gave a wrong result from the very first step. The step that scales the sound to a standard level now runs in the app instead of on the graphics card.
 - **Self-test:** the first time the app uses the graphics card, it checks one test piece against the processor. If they differ, it uses the processor instead, so a graphics card that gets it wrong can no longer spoil a song.

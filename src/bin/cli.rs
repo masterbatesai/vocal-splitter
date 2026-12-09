@@ -184,9 +184,7 @@ fn bench(args: &Args) -> Result<()> {
     let name = if args.model == "htdemucs_ft" { "htdemucs" } else { args.model.as_str() };
     println!("Vocal Splitter {} engine test | model {name} | {} processor threads", env!("CARGO_PKG_VERSION"),
              std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0));
-    print_graphics_cards();
-    // Measure the graphics card even if it fails the app's self-test.
-    vocal_splitter::onnx::SKIP_GPU_SELF_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    let have_gpu = print_graphics_cards();
     let dir = match &args.model_dir {
         Some(d) => d.clone(),
         None => {
@@ -227,7 +225,6 @@ fn bench(args: &Args) -> Result<()> {
     let mut reference: Option<Vec<Vec<Vec<f32>>>> = None;
     let mut base_time = None;
     let mut gpu_ok = false;
-    let mut gpu_started = false;
     for b in [Backend::Builtin, Backend::Cpu, Backend::Gpu] {
         print!("\n{:<32}", b.used_label());
         let _ = std::io::stdout().flush();
@@ -241,7 +238,9 @@ fn bench(args: &Args) -> Result<()> {
         };
         let load = t.elapsed().as_secs_f64();
         if b == Backend::Gpu {
-            gpu_started = true;
+            if let Some(setup) = vocal_splitter::onnx::gpu_setup() {
+                print!("[settings: {}] ", vocal_splitter::onnx::setup_name(setup));
+            }
         }
         let m = &bag.models[0];
         let mut times = Vec::new();
@@ -288,8 +287,9 @@ fn bench(args: &Args) -> Result<()> {
     }
     println!("\n(Higher dB = closer to the built-in result; above 40 dB is the same to the ear.)");
 
-    if gpu_started && !gpu_ok {
-        println!("\nThe graphics card gave a wrong result. Checking each stage of the model on it...");
+    let default_ok = gpu_ok && vocal_splitter::onnx::gpu_setup().map(|s| s == vocal_splitter::onnx::DML_SETUPS[0].1).unwrap_or(false);
+    if have_gpu && vocal_splitter::onnx::available() && !default_ok {
+        println!("\nThe graphics card is wrong with its default settings. Checking each stage with each setting...");
         let sig = {
             let spec = hub::read_bag_models(&dir, name)?;
             spec.into_iter().next().ok_or_else(|| anyhow::anyhow!("no model"))?
@@ -303,15 +303,15 @@ fn bench(args: &Args) -> Result<()> {
         let (mag, ms, mx, xs) = m.models[0].network_inputs(&mix);
         drop(m);
         match vocal_splitter::onnx::gpu_diagnose(&tensors, ms, mag, xs, mx) {
-            Ok(stages) => {
-                use vocal_splitter::onnx::DIAG_LEVELS;
-                println!("Match with the processor in dB (40+ is right), by ONNX Runtime optimisation level:");
+            Ok((stages, times)) => {
+                use vocal_splitter::onnx::DML_SETUPS;
+                println!("Match with the processor in dB (40+ is right), for each graphics-card setting:");
                 print!("{:<11}", "stage");
-                for l in DIAG_LEVELS {
-                    print!("{l:>9}");
+                for (n, _) in DML_SETUPS {
+                    print!("{n:>11}");
                 }
-                println!("  NaN/inf");
-                let mut first_bad: Vec<Option<String>> = vec![None; DIAG_LEVELS.len()];
+                println!();
+                let mut first_bad: Vec<Option<String>> = vec![None; DML_SETUPS.len()];
                 for st in &stages {
                     print!("{:<11}", st.stage);
                     for (k, db) in st.snr_db.iter().enumerate() {
@@ -319,15 +319,23 @@ fn bench(args: &Args) -> Result<()> {
                         if bad && first_bad[k].is_none() {
                             first_bad[k] = Some(st.stage.clone());
                         }
-                        print!("{:>8.0}{}", db, if bad { "!" } else { " " });
+                        print!("{:>10.0}{}", db, if bad { "!" } else { " " });
                     }
-                    println!("  {}", st.invalid);
+                    println!();
                 }
-                println!();
-                for (l, f) in DIAG_LEVELS.iter().zip(&first_bad) {
-                    match f {
-                        Some(s) => println!("Optimisation {l}: first wrong stage {s}"),
-                        None => println!("Optimisation {l}: every stage right"),
+                print!("{:<11}", "time (s)");
+                for t in &times {
+                    match t {
+                        Ok(t) => print!("{t:>10.2} "),
+                        Err(_) => print!("{:>10} ", "failed"),
+                    }
+                }
+                println!("\n");
+                for (((n, _), f), t) in DML_SETUPS.iter().zip(&first_bad).zip(&times) {
+                    match (f, t) {
+                        (_, Err(e)) => println!("{n:<10} could not run: {e}"),
+                        (Some(s), _) => println!("{n:<10} first wrong stage: {s}"),
+                        (None, _) => println!("{n:<10} every stage right"),
                     }
                 }
             }
@@ -337,8 +345,9 @@ fn bench(args: &Args) -> Result<()> {
     Ok(())
 }
 
-/// List the graphics cards Windows offers (the DirectML engine uses the fastest one).
-fn print_graphics_cards() {
+/// List the graphics cards Windows offers (the DirectML engine uses the fastest
+/// one). Returns whether there is one.
+fn print_graphics_cards() -> bool {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
     let mut seen = Vec::new();
     for a in instance.enumerate_adapters(wgpu::Backends::PRIMARY) {
@@ -352,4 +361,5 @@ fn print_graphics_cards() {
     if seen.is_empty() {
         println!("Graphics: none found");
     }
+    !seen.is_empty()
 }

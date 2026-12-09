@@ -375,7 +375,13 @@ impl App {
                     for n in notes {
                         send(Ev::Log(format!("Note: {n}")));
                     }
-                    send(Ev::Log(format!("Running on the {}.", sep.engine.used_label())));
+                    let settings = match (sep.engine, vocal_splitter::onnx::gpu_setup()) {
+                        (Backend::Gpu, Some(d)) if d != vocal_splitter::onnx::DML_SETUPS[0].1 => {
+                            format!(" (settings: {})", vocal_splitter::onnx::setup_name(d))
+                        }
+                        _ => String::new(),
+                    };
+                    send(Ev::Log(format!("Running on the {}{settings}.", sep.engine.used_label())));
                     *guard = Some(sep);
                 }
                 let sep = guard.as_ref().unwrap();
