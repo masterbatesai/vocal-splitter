@@ -289,7 +289,7 @@ fn bench(args: &Args) -> Result<()> {
 
     let default_ok = gpu_ok && vocal_splitter::onnx::gpu_setup().map(|s| s == vocal_splitter::onnx::DML_SETUPS[0].1).unwrap_or(false);
     if have_gpu && vocal_splitter::onnx::available() && !default_ok {
-        println!("\nThe graphics card is wrong with its default settings. Checking each stage with each setting...");
+        println!("\nThe graphics card is wrong with its first setting. Checking each stage with each setting...");
         let sig = {
             let spec = hub::read_bag_models(&dir, name)?;
             spec.into_iter().next().ok_or_else(|| anyhow::anyhow!("no model"))?

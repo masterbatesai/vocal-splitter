@@ -217,11 +217,13 @@ pub struct DmlSetup {
 }
 
 /// The settings tried, in order, with short names for the engine test.
+/// DirectML's layer fusing computed the DConv layers wrongly on an RTX 3060 Ti,
+/// so it is off in the first setting (about 10% slower than with it).
 pub const DML_SETUPS: [(&str, DmlSetup); 5] = [
-    ("default", DmlSetup { metacommands: true, fusion: true, optimize: true }),
-    ("no-mc", DmlSetup { metacommands: false, fusion: true, optimize: true }),
     ("no-fuse", DmlSetup { metacommands: true, fusion: false, optimize: true }),
+    ("default", DmlSetup { metacommands: true, fusion: true, optimize: true }),
     ("no-both", DmlSetup { metacommands: false, fusion: false, optimize: true }),
+    ("no-mc", DmlSetup { metacommands: false, fusion: true, optimize: true }),
     ("no-mc,off", DmlSetup { metacommands: false, fusion: true, optimize: false }),
 ];
 

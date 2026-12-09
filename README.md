@@ -130,10 +130,16 @@ Songs you saved stay in `Music\Vocal Splitter`.
 |---|---|
 | **Auto** (default) | The graphics card if it works on this PC, otherwise the processor. |
 | **Graphics card** | ONNX Runtime with DirectML. Works with most NVIDIA, AMD and Intel graphics on Windows 10/11. |
-| **Processor** | ONNX Runtime on the processor. About 2× faster than the built-in engine. |
+| **Processor** | ONNX Runtime on the processor. About 1.5–2× faster than the built-in engine. |
 | **Processor (built-in)** | The app's own Rust engine. Slowest, but needs no `.dll` files. |
 
-All of them give the same result (checked to 80+ dB). To see which is fastest on your PC,
+On an RTX 3060 Ti the graphics card took 0.26 s per 7.8-second piece of music: about 11× the
+built-in engine, and over 6× ONNX Runtime on a 12-thread processor.
+
+The first time the graphics card is used, the app checks a test piece against the processor.
+DirectML computed some layers wrongly on that card unless its layer fusing was off, so the app
+tries a few DirectML settings and keeps the first one that matches; if none does, it uses the
+processor. All engines give the same result (checked to 80+ dB). To see the numbers for your PC,
 double-click **`engine-test.bat`** in the zip folder: it times each engine on a short piece of
 music and prints the numbers. The log in the app says which engine ran.
 
